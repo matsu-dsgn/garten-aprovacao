@@ -623,12 +623,15 @@
 
     const gen = el("button", { class: "btn dark" }, "Gerar novo link");
     gen.addEventListener("click", async () => {
-      if (!(await G.ask({ title: "Gerar um novo link?", text: "O link anterior para de funcionar na hora.", okLabel: "Gerar link" }))) return;
+      const { data: cur } = await sb.from("month_links").select("token").eq("month_id", m.id).maybeSingle();
+      let hasLink = !!cur?.token;
+      if (!hasLink) { try { hasLink = !!localStorage.getItem(`garten-link-${m.slug}`); } catch { /* ok */ } }
+      if (hasLink && !(await G.ask({ title: `Gerar um novo link de ${m.title}?`, text: `O link anterior de ${m.title} para de funcionar na hora. Os links dos outros meses não mudam.`, okLabel: "Gerar link" }))) return;
       const { data: token, error } = await sb.rpc("rotate_month_token", { p_month: m.id });
       if (error) { out.className = "msg err"; out.textContent = error.message; return; }
       const { error: e2 } = await sb.from("month_links").upsert({ month_id: m.id, token, created_at: new Date().toISOString() });
       out.className = e2 ? "msg err" : "msg okk";
-      out.textContent = e2 ? `Link gerado, mas não consegui salvar para copiar depois: ${e2.message}` : "Link novo gerado. O anterior parou de funcionar.";
+      out.textContent = e2 ? `Link gerado, mas não consegui salvar para copiar depois: ${e2.message}` : (hasLink ? `Link novo de ${m.title} gerado. O anterior deste mês parou de funcionar.` : `Link de ${m.title} gerado.`);
       showLink(urlFor(token));
     });
     const revoke = el("button", { class: "btn bad", hidden: true }, "Encerrar link");
