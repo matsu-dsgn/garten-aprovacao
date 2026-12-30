@@ -47,8 +47,8 @@
     const since = new Date(Date.now() - Number(period) * 864e5).toISOString();
     const [media, queue, eds, runs] = await Promise.all([
       sb.from("ig_media").select("*").eq("network", "instagram").gte("published_at", since).order("published_at", { ascending: false }),
-      sb.from("posts").select("id, title, format, editoria, scheduled_at, publish_status, publish_error, stories_done, months(slug)")
-        .in("publish_status", ["agendado", "publicando", "erro"]).order("scheduled_at"),
+      sb.from("posts").select("id, title, format, editoria, scheduled_at, publish_status, publish_error, stories_done, parent_id, months(slug)")
+        .in("publish_status", ["agendado", "manual", "publicando", "erro"]).order("scheduled_at"),
       sb.from("editorias").select("slug, name").order("sort"),
       sb.from("ig_sync_runs").select("*").order("run_at", { ascending: false }).limit(1),
     ]);
@@ -126,7 +126,7 @@
     const card = (p) => {
       const path = d.cover[p.id]?.asset_paths?.[0];
       const src = path && d.urls[path];
-      const href = `kanban.html?mes=${encodeURIComponent(p.months?.slug || "")}&post=${encodeURIComponent(p.id)}`;
+      const href = `kanban.html?mes=${encodeURIComponent(p.months?.slug || "")}&post=${encodeURIComponent(p.parent_id || p.id)}`;
       const bad = p.publish_status === "erro";
       return el("li", { class: `pub-q${bad ? " bad" : ""}` },
         src && !/\.mp4$/i.test(path) ? el("img", { src, alt: "", loading: "lazy" }) : el("span", { class: "pub-q-ph" }),
@@ -134,7 +134,7 @@
           el("a", { href, class: "pub-q-title" }, p.title),
           el("span", { class: "msg" }, `${G.FORMATS[p.format] || p.format} · ${p.scheduled_at ? dt(p.scheduled_at) : "sem horário"}`),
           bad ? el("span", { class: "msg err" }, p.publish_error || "Erro ao publicar")
-            : el("span", { class: "pub-when" }, p.publish_status === "publicando" ? "Publicando agora" : until(p.scheduled_at))),
+            : el("span", { class: "pub-when" }, p.publish_status === "publicando" ? "Publicando agora" : p.publish_status === "manual" ? "O cliente posta à mão" : until(p.scheduled_at))),
         bad ? el("a", { class: "btn ghost", href }, "Abrir e reagendar") : null);
     };
     return el("section", { class: "panel" },

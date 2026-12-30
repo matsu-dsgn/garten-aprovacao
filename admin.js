@@ -197,9 +197,10 @@
 
   async function fillOverview(box, m) {
     try {
-      const { data: posts, error } = await sb.from("posts").select("id, title, post_date, kind, origin, assignee, scheduled, validated_by, validated_at, validation_withdrawn").eq("month_id", m.id).order("post_date");
+      const { data: rows, error } = await sb.from("posts").select("id, title, post_date, format, parent_id, publish_status, kind, origin, assignee, scheduled, validated_by, validated_at, validation_withdrawn").eq("month_id", m.id).order("post_date");
       if (error) throw error;
-      const ids = posts.map((p) => p.id);
+      const ids = rows.map((p) => p.id);
+      const posts = G.nest(rows);
       const q = (t, order) => ids.length ? sb.from(t).select("*").in("post_id", ids).order(order) : Promise.resolve({ data: [] });
       const semana = new Date(Date.now() - 7 * 864e5).toISOString();
       const [v, dc, tm, rd, rv] = await Promise.all([
@@ -226,7 +227,7 @@
       // Kanban
       const cols = { fazer: [], producao: [], revisao: [], cliente: [], ajuste: [], pronto: [] };
       for (const p of posts) {
-        const st = G.kanbanState(d, p);
+        const st = G.cardState(d, p);
         cols[G.KANBAN_SUB[st.col].col].push({ ...p, stage: st.stage });
       }
       const today = new Date(); today.setHours(0, 0, 0, 0);
@@ -290,13 +291,13 @@
     (async () => {
       const since = new Date(Date.now() - 7 * 864e5).toISOString();
       const [q, md] = await Promise.all([
-        sb.from("posts").select("id, scheduled_at, publish_status").in("publish_status", ["agendado", "erro"]).order("scheduled_at"),
+        sb.from("posts").select("id, scheduled_at, publish_status").in("publish_status", ["agendado", "manual", "erro"]).order("scheduled_at"),
         sb.from("ig_media").select("product_type, reach, saved, shares").eq("network", "instagram").gte("published_at", since),
       ]);
       if (q.error || md.error) return;
       const fila = q.data || [], pub = md.data || [];
       const erros = fila.filter((p) => p.publish_status === "erro").length;
-      const prox = fila.find((p) => p.publish_status === "agendado");
+      const prox = fila.find((p) => p.publish_status !== "erro");
       const feed = pub.filter((m) => m.product_type !== "STORY");
       const hasIns = feed.some((m) => m.reach != null);
       const saved = feed.reduce((a, m) => a + (m.saved || 0), 0);
@@ -338,7 +339,7 @@
   let notifTimer = null;
   function avisosPanel() {
     const box = el("section", { class: "avisos", "aria-live": "polite" });
-    const icon = { agendado: "Agendado", data_passou: "Data passou", sem_horario: "Sem horário", erro_publicacao: "Erro" };
+    const icon = { agendado: "Agendado", data_passou: "Data passou", sem_horario: "Sem horário", erro_publicacao: "Erro", postar_stories: "Stories" };
     const load = async (notify) => {
       const { data, error } = await sb.from("notifications").select("*").is("read_at", null).order("created_at", { ascending: false }).limit(20);
       if (error || !data) return;
@@ -386,7 +387,7 @@
   }
 
   function monthsView() {
-    const stats = months.length ? sb.from("posts").select("month_id, scheduled").in("month_id", months.map((m) => m.id)).then(({ data }) => {
+    const stats = months.length ? sb.from("posts").select("month_id, scheduled").is("parent_id", null).in("month_id", months.map((m) => m.id)).then(({ data }) => {
       const o = {}; for (const p of data || []) { const x = (o[p.month_id] ||= { total: 0, sched: 0 }); x.total++; if (p.scheduled) x.sched++; } return o;
     }) : Promise.resolve({});
     const cards = months.map((m, i) => {
@@ -417,9 +418,10 @@
 
   // ---------- Mês aberto ----------
   async function loadData(m) {
-    const { data: posts, error } = await sb.from("posts").select("*").eq("month_id", m.id).order("post_date").order("sort");
+    const { data: rows, error } = await sb.from("posts").select("*").eq("month_id", m.id).order("post_date").order("sort");
     if (error) throw error;
-    const ids = posts.map((p) => p.id);
+    const ids = rows.map((p) => p.id);
+    const posts = G.nest(rows); // Stories do card fica dentro do feed (post.story)
     const [v, d, a, c, t] = await Promise.all([
       ids.length ? sb.from("versions").select("*").in("post_id", ids).order("number") : { data: [] },
       ids.length ? sb.from("decisions").select("*").in("post_id", ids).order("created_at") : { data: [] },
@@ -432,7 +434,7 @@
     const drafts = all.filter((x) => !x.sent);
     // Miniaturas: rascunhos + arte atual de cada post (o que está com o cliente)
     const sentAll = all.filter((x) => x.sent);
-    const curArtes = posts.map((p) => G.latestVersion(sentAll, p.id, "arte")).filter(Boolean);
+    const curArtes = rows.map((p) => G.latestVersion(sentAll, p.id, "arte")).filter(Boolean);
     const draftUrls = await GWork.signed(sb, [...drafts, ...curArtes].flatMap(GWork.pathsOf));
     return { posts, allVersions: all, versions: sentAll, drafts, draftUrls, decisions: d.data || [], approvers: a.data || [], comments: c.data || [], team: t.data || [] };
   }
@@ -485,7 +487,7 @@
       const b = el("div", { class: `cal-post${locked ? " locked" : ""}${tight.has(p.id) ? " tight" : ""}`, draggable: locked ? "false" : "true", "data-id": p.id, tabindex: "0",
         title: locked ? "Publicado: não dá para mover" : "Arraste para outro dia · clique para abrir" },
         el("b", {}, el("i", { class: `dot ${s}` }), p.title),
-        el("span", {}, [G.FORMATS[p.format], edName(p.editoria), p.scheduled && p.scheduled_at ? `${tight.has(p.id) ? "⚠" : "⏱"} ${new Date(p.scheduled_at).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}` : null].filter(Boolean).join(" · ")));
+        el("span", {}, [G.formatLabel(p), edName(p.editoria), p.scheduled && p.scheduled_at ? `${tight.has(p.id) ? "⚠" : "⏱"} ${new Date(p.scheduled_at).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}` : null].filter(Boolean).join(" · ")));
       b.addEventListener("click", () => { const r = document.getElementById(`row-${p.id}`); if (r) { r.open = true; openPosts.add(p.id); G.scrollTo(r); } });
       b.addEventListener("dragstart", (e) => { dragId = p.id; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", p.id); b.classList.add("dragging"); });
       b.addEventListener("dragend", () => { b.classList.remove("dragging"); document.querySelectorAll(".cal-day.drop").forEach((x) => x.classList.remove("drop")); });
@@ -863,7 +865,7 @@
     });
 
     // Revisão interna: pedir ajuste em cada parte e enviar o post completo ao cliente
-    const review = GWork.reviewPanel({ sb, post: p, all: data.allVersions, urls: data.draftUrls, team: data.team,
+    const review = GWork.reviewPanel({ sb, post: p, all: data.allVersions, urls: data.draftUrls, team: data.team, decisions: data.decisions,
       onChange: async (text) => { flash = { id: p.id, kind: "okk", text }; openPosts.add(p.id); await openMonth(m, true); } });
     if (flash?.id === p.id && flash.field === "date") { saved(dateTag, "Salvo"); out.className = "msg okk"; out.textContent = flash.text; flash = null; }
     if (flash?.id === p.id) { out.className = `msg ${flash.kind || "okk"}`; out.textContent = flash.text; flash = null; }
@@ -877,6 +879,9 @@
       el("div", { class: "post-body" },
       composerBox,
       review,
+      p.story ? el("div", { class: "addrow" }, el("b", {}, "Stories no mesmo card"),
+        el("span", {}, [p.story.scheduled ? GWork.schedLabel(p.story) : G.STATUS_LABEL[G.stageState(data, p.story, "arte").status], p.story.interactive ? "o cliente posta" : "o sistema publica"].join(" · ")),
+        el("a", { href: `kanban.html?mes=${encodeURIComponent(m.slug)}&post=${encodeURIComponent(p.id)}` }, "Abrir no Kanban")) : null,
       contests,
       postTabs(p, [
         { key: "hist", label: "Histórico", count: G.STAGES.reduce((n, s) => n + states[s.key].decisions.length, 0),

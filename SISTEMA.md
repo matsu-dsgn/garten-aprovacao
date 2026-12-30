@@ -116,6 +116,13 @@ Admin ──► Edge Function "relatorio" ──► congela números do mês
 - **Opções de capa:** no carrossel o upload tem dois campos, *Capa* (até 5 versões, A a E) e *Demais lâminas* (em sequência, ordem por arrastar). No post de feed há um campo só, que aceita várias versões. O admin marca na revisão interna qual vai ao cliente (`choose_cover`) e pode trocar até enviar. As não escolhidas ficam em `versions.cover_options`, só para a equipe; o banco recusa enviar sem escolha (`guard_cover`).
 - Upload: PNG, JPG e MP4. Tipo checado pelos **bytes do arquivo** (não só pela extensão); WEBP é recusado porque o Instagram não publica.
 
+### 4.4.1 Post casado (feed + Stories no mesmo card)
+- O Stories é um registro próprio em `posts`, com `parent_id` apontando para o feed. Um por card. Título, data, editoria e responsável acompanham o feed. No front, `G.nest()` devolve o feed com `post.story`.
+- **Horário:** presets contados do feed (Juntos, 1h, 2h) ou "Outra data". Se o feed muda de horário, os presets acompanham (`stories_segue_feed`). O Stories dos presets nunca sai antes do feed.
+- **Interação** (enquete, link, caixa de perguntas, outra): a API da Meta não publica figurinhas. Com a caixa marcada o post fica em `publish_status = 'manual'` e o publicador nunca o pega.
+- **Cliente:** aprova as duas peças juntas ou pede ajuste em uma só (`part` = `feed`, `stories` ou `ambos`). Depois do ok, baixa as telas do Stories com interação, põe lembrete no calendário e marca "Já postei" (liberado 2h antes do horário).
+- **Reserva do admin:** na hora marcada sai o aviso `postar_stories`, uma vez. O card tem "Avisar no WhatsApp" (mensagem pronta com o link do post) e "Marcar como postado".
+
 ### 4.5 Posts de oportunidade
 - Criados em "⚡ Nova oportunidade": pulam a pauta, o cliente aprova o post pronto.
 - Origem: `agencia`, `cliente` ou `radar`.
@@ -124,6 +131,8 @@ Admin ──► Edge Function "relatorio" ──► congela números do mês
 
 ### 4.6 Agendamento e publicação automática
 - **Auto-agendamento** quando o cliente dá o OK final, usando a data do card e um horário sugerido pelo sistema (`auto_schedule_on_approval`).
+- **Ok em cima da hora ou atrasado:** o post sai 1h depois do ok, na próxima meia hora cheia, até 20h, com 3h entre posts de feed. Passou disso, só avisa o admin.
+- O horário do feed pode ser definido no card antes da aprovação (`posts.planned_time`).
 - Agendamento manual/cancelamento pelo admin (`schedule_post`).
 - Trigger bloqueia agendar post sem **arte aprovada** ou sem data/hora.
 - Cron a cada 5 min chama `publicar`, que pega os posts vencidos (`claim_due_posts`) e publica via Graph API (feed, carrossel, Reels, Stories e sequência de Stories).
@@ -132,7 +141,7 @@ Admin ──► Edge Function "relatorio" ──► congela números do mês
 - Facebook já suportado; Instagram segue como rede principal.
 
 ### 4.7 Avisos ao admin
-- Tabela `notifications`: agendado, data passou, sem horário livre, erro de publicação.
+- Tabela `notifications`: agendado, data passou, sem horário livre, erro de publicação, hora de postar o Stories.
 - **Sino no painel** + **notificação nativa do navegador** no Mac.
 - **E-mail via Resend** para receber no celular (`notificar`).
 - Web Push com VAPID: estrutura pronta no banco (inscrições + chave no Vault), uso adiado.
@@ -175,7 +184,7 @@ Admin ──► Edge Function "relatorio" ──► congela números do mês
 | `radar_runs`, `radar_alerts` | Radar legislativo |
 | `push_subscriptions` | Inscrições de Web Push |
 
-Funções RPC principais: `my_role`, `auth_email`, `my_funcao`, `is_admin`, `is_team`, `rotate_month_token`, `revoke_month_token`, `claim_post`, `send_post`, `request_internal_adjust`, `choose_cover`, `schedule_post`, `mark_notifications_read`, `set_media_editoria`, `save_push_subscription`, `delete_push_subscription`.
+Funções RPC principais: `my_role`, `auth_email`, `my_funcao`, `is_admin`, `is_team`, `rotate_month_token`, `revoke_month_token`, `claim_post`, `send_post`, `request_internal_adjust`, `choose_cover`, `schedule_post`, `add_story`, `remove_story`, `set_story_time`, `set_interaction`, `set_planned_time`, `recall_post`, `mark_notifications_read`, `set_media_editoria`, `save_push_subscription`, `delete_push_subscription`.
 
 ---
 
@@ -183,7 +192,7 @@ Funções RPC principais: `my_role`, `auth_email`, `my_funcao`, `is_admin`, `is_
 
 | Função | Quem chama | Autenticação | Faz |
 |---|---|---|---|
-| `cliente` | Página do cliente | Token do mês (`x-month-token`), CORS restrito | Lê o mês, registra decisões, radar do cliente |
+| `cliente` | Página do cliente | Token do mês (`x-month-token`), CORS restrito | Lê o mês, registra decisões, "Já postei" do Stories (`?v=stories`), radar do cliente |
 | `publicar` | pg_cron | `x-cron-secret` | Publica posts vencidos na Meta |
 | `metricas` | pg_cron ou admin | `x-cron-secret` ou JWT de admin | Sincroniza mídias e métricas |
 | `notificar` | Trigger do banco | `x-cron-secret` | Envia aviso por e-mail (Resend) |

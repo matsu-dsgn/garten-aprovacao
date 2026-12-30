@@ -22,6 +22,7 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 const SUBJECT: Record<string, string> = {
   agendado: "Post agendado", data_passou: "Aprovado, mas a data passou",
   sem_horario: "Aprovado, sem horário livre", erro_publicacao: "Erro ao publicar",
+  postar_stories: "Hora de postar o Stories",
 };
 
 Deno.serve(async (req) => {

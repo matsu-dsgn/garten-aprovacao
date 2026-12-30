@@ -57,7 +57,7 @@ async function authMonth(slug: string | null, token: string | null) {
 
 async function loadState(month: { id: string; slug: string }) {
   const { data: posts } = await db.from("posts")
-    .select("id, post_date, format, theme, editoria, kind, origin, respond_by, title, objective, direction, checklist, scheduled, publish_status, refs, sort")
+    .select("id, post_date, format, theme, editoria, kind, origin, respond_by, title, objective, direction, checklist, scheduled, scheduled_at, publish_status, refs, sort, parent_id, story_offset, interactive, sticker_kind, sticker_detail, ig_permalink")
     .eq("month_id", month.id).order("post_date").order("sort");
   const ids = (posts ?? []).map((p) => p.id);
   const [{ data: versions }, { data: decisions }, { data: approvers }, { data: editorias }] = await Promise.all([
@@ -118,31 +118,59 @@ async function decide(req: Request, month: { id: string; slug: string }) {
     .eq("slug", actor).eq("active", true).maybeSingle();
   if (!approver) return json(req, { error: "Selecione quem está aprovando" }, 400);
 
+  // Post casado: o cliente responde ao feed, ao Stories do card ou aos dois de uma vez
+  const part = String(body.part ?? "feed");
+  if (!["feed", "stories", "ambos"].includes(part) || (part !== "feed" && stage !== "arte")) return json(req, { error: "Peça inválida" }, 400);
+
   // IDOR: o post precisa pertencer ao mês do token
-  const { data: post } = await db.from("posts").select("id, scheduled")
+  const { data: post } = await db.from("posts").select("id, scheduled, publish_status, parent_id")
     .eq("id", postId).eq("month_id", month.id).maybeSingle();
   if (!post) return json(req, { error: "Post não encontrado" }, 404);
-  if (post.scheduled) return json(req, { error: "Post já agendado — mudanças viram pedido de alteração" }, 409);
+  let alvos = [post];
+  if (part !== "feed") {
+    const { data: story } = await db.from("posts").select("id, scheduled, publish_status, parent_id")
+      .eq("parent_id", postId).eq("month_id", month.id).maybeSingle();
+    if (!story) return json(req, { error: "Este post não tem Stories" }, 404);
+    // Stories primeiro: quando o feed entra na agenda, o Stories já conta como aprovado
+    alvos = part === "stories" ? [story] : [story, post];
+  }
+  const travado = (p: { scheduled: boolean; publish_status: string | null }) => p.scheduled || p.publish_status === "publicado" || p.publish_status === "publicando";
+  if (alvos.some(travado)) return json(req, { error: "Post já agendado. Para mudar, fale com a agência." }, 409);
 
   // Versão atual da etapa (o servidor escolhe, não o cliente)
-  let versionId: string | null = null;
-  if (stage === "pauta") {
-    const { count } = await db.from("versions").select("id", { count: "exact", head: true })
-      .eq("post_id", postId).eq("stage", "arte").eq("sent", true);
-    if ((count ?? 0) > 0) return json(req, { error: "A arte já subiu — a pauta está travada" }, 409);
-  } else {
-    const { data: v } = await db.from("versions").select("id").eq("post_id", postId).eq("stage", stage)
-      .eq("sent", true).order("number", { ascending: false }).limit(1).maybeSingle();
-    if (!v) return json(req, { error: "Ainda não há versão para aprovar" }, 409);
-    versionId = v.id;
+  const rows = [];
+  for (const alvo of alvos) {
+    let versionId: string | null = null;
+    if (stage === "pauta") {
+      const { count } = await db.from("versions").select("id", { count: "exact", head: true })
+        .eq("post_id", alvo.id).eq("stage", "arte").eq("sent", true);
+      if ((count ?? 0) > 0) return json(req, { error: "A arte já subiu, a pauta está travada" }, 409);
+    } else {
+      const { data: v } = await db.from("versions").select("id").eq("post_id", alvo.id).eq("stage", stage)
+        .eq("sent", true).order("number", { ascending: false }).limit(1).maybeSingle();
+      if (!v) return json(req, { error: "Ainda não há versão para aprovar" }, 409);
+      versionId = v.id;
+    }
+    rows.push({ post_id: alvo.id, stage, version_id: versionId, actor, status, note: note || null,
+      // Observação por lâmina é do feed; nos dois juntos, vale só o texto geral
+      slide_notes: part === "ambos" ? {} : slide_notes });
   }
 
-  // Wilker e Letícia têm o mesmo peso: vale a última resposta
-  const { error } = await db.from("decisions").insert({
-    post_id: postId, stage, version_id: versionId, actor, status,
-    note: note || null, slide_notes,
-  });
+  // Wilker e Letícia têm o mesmo peso: vale a última resposta. Uma gravação só: ou entram as duas, ou nenhuma.
+  const { error } = await db.from("decisions").insert(rows);
   if (error) return json(req, { error: "Não foi possível salvar" }, 500);
+  return json(req, await loadState(month));
+}
+
+// "Já postei": o cliente avisa que postou à mão o Stories com interação. As regras ficam em client_mark_story.
+async function markStory(req: Request, month: { id: string; slug: string }) {
+  let body: Record<string, unknown>;
+  try { body = await req.json(); } catch { return json(req, { error: "JSON inválido" }, 400); }
+  const storyId = String(body.post_id ?? "");
+  if (!UUID_RE.test(storyId) || typeof body.done !== "boolean") return json(req, { error: "Pedido inválido" }, 400);
+  const { data, error } = await db.rpc("client_mark_story", { p_post: storyId, p_month: month.id, p_done: body.done });
+  if (error) return json(req, { error: "Não foi possível salvar" }, 500);
+  if (!data) return json(req, { error: "Este Stories não pode ser marcado agora. Recarregue a página." }, 409);
   return json(req, await loadState(month));
 }
 
@@ -241,7 +269,9 @@ async function criarCard(alertId: string, actor: string) {
 async function desfazerCard(alertId: string) {
   const { data: post } = await db.from("posts").select("id, scheduled").eq("radar_alert_id", alertId).maybeSingle();
   if (!post) return;
-  const { count } = await db.from("versions").select("id", { count: "exact", head: true }).eq("post_id", post.id);
+  const { data: filhos } = await db.from("posts").select("id").eq("parent_id", post.id);
+  const { count } = await db.from("versions").select("id", { count: "exact", head: true })
+    .in("post_id", [post.id, ...(filhos ?? []).map((f) => f.id)]);
   if (!post.scheduled && !(count ?? 0)) {
     await db.from("posts").delete().eq("id", post.id);
     await db.from("radar_alerts").update({ status: "lido" }).eq("id", alertId).eq("status", "virou_pauta");
@@ -304,6 +334,10 @@ Deno.serve(async (req) => {
   if (url.searchParams.get("v") === "relatorio") {
     if (req.method !== "GET") return json(req, { error: "Método não permitido" }, 405);
     return reportView(req, url.searchParams.get("r"));
+  }
+  if (url.searchParams.get("v") === "stories") {
+    if (req.method !== "POST") return json(req, { error: "Método não permitido" }, 405);
+    return markStory(req, month);
   }
   const isRadar = url.searchParams.get("v") === "radar";
   if (isRadar && req.method === "GET") return json(req, await radarState());

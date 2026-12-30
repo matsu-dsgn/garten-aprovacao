@@ -34,7 +34,9 @@
   }
 
   // Coluna do card = estado real do post (regra compartilhada com o painel, em common.js)
-  const state = (p) => G.kanbanState(d, p);
+  // Com Stories no card, a coluna é a da peça menos adiantada (G.cardState); own() é o estado só do feed.
+  const state = (p) => G.cardState(d, p);
+  const own = (p) => G.kanbanState(d, p);
   const sub = (p) => state(p).col;
   const column = (p) => SUB[sub(p)].col;
 
@@ -42,13 +44,19 @@
     const { data: posts } = await sb.from("posts").select("*").eq("month_id", monthId).order("post_date").order("sort");
     const ids = (posts || []).map((p) => p.id);
     const q = (t, order = "created_at") => ids.length ? sb.from(t).select("*").in("post_id", ids).order(order) : Promise.resolve({ data: [] });
-    const [v, dec, com, team, eds] = await Promise.all([
+    const slug = months.find((m) => m.id === monthId)?.slug;
+    const admin = me.role === "admin";
+    const [v, dec, com, team, eds, cfgPub, link] = await Promise.all([
       q("versions", "number"), q("decisions"), q("post_comments"),
       sb.from("team_members").select("*"), sb.from("editorias").select("*").order("sort"),
+      // Só o admin lê estes dois (também travado no banco): horário padrão do feed e link do cliente para o WhatsApp
+      admin ? sb.from("pub_settings").select("feed_time").maybeSingle() : { data: null },
+      admin ? sb.from("month_links").select("token").eq("month_id", monthId).maybeSingle() : { data: null },
     ]);
     const all = v.data || [];
     d = {
-      posts: posts || [], all, sent: all.filter((x) => x.sent), drafts: all.filter((x) => !x.sent),
+      posts: G.nest(posts), feedTime: cfgPub.data?.feed_time || null,
+      clientLink: link.data?.token ? `${location.href.replace(/kanban\.html.*$/, "")}index.html?m=${encodeURIComponent(slug)}#k=${link.data.token}` : null, all, sent: all.filter((x) => x.sent), drafts: all.filter((x) => !x.sent),
       decisions: dec.data || [], comments: com.data || [], team: team.data || [], editorias: eds.data || [],
     };
     d.urls = await GWork.signed(sb, all.flatMap(GWork.pathsOf));
@@ -81,7 +89,7 @@
     const mine = p.assignee === me.email;
     const ncom = d.comments.filter((c) => c.post_id === p.id).length;
     const dt = G.fmtDate(p.post_date);
-    const st = state(p); const sk = sub(p);
+    const st = own(p); const sk = st.col;
     const who = p.assignee ? GWork.nameOf(d.team, p.assignee) : null;
     const card = el("button", { class: `kcard s-${sk}${mine ? " mine" : ""}`, type: "button", "data-id": p.id,
       onclick: (e) => { if (card.dataset.dragged) { delete card.dataset.dragged; e.preventDefault(); return; } openPost = p.id; render(); } },
@@ -101,7 +109,30 @@
       const r = card.getBoundingClientRect();
       card.style.setProperty("--mx", `${e.clientX - r.left}px`); card.style.setProperty("--my", `${e.clientY - r.top}px`);
     });
-    return card;
+    return p.story ? el("div", { class: "kduo" }, card, storyChip(p)) : card;
+  }
+
+  // ---------- Stories do card ----------
+  const nTelas = (s) => (G.latestVersion(d.all, s.id, "arte")?.asset_paths || []).length;
+  const storyWhen = (p) => { const t = G.storyTime(p, d.feedTime); return t ? `${t.getDate()} ${G.MONTHS[t.getMonth()]}, ${G.hm(t)}` : OFFSET[p.story.story_offset]; };
+  const OFFSET = { 0: "Junto com o feed", 60: "1h depois do feed", 120: "2h depois do feed" };
+  // Etiqueta da peça: na agenda, o que importa é quem publica
+  function storyPill(s) {
+    if (s.publish_status === "publicado") return { cls: "c-pronto", text: "Publicado ✓" };
+    if (s.publish_status === "erro") return { cls: "c-ajuste", text: "Erro ao publicar" };
+    if (s.scheduled) return s.interactive ? { cls: "c-mao", text: "Postar à mão" } : { cls: "c-pronto", text: "Publica sozinho" };
+    const st = G.storyState(d, s);
+    return { cls: `c-${SUB[st.col].col}`, text: nTelas(s) || st.col === "revisao" ? SUB[st.col].label : "Falta a arte" };
+  }
+  const pillEl = (x) => el("span", { class: `kpill ${x.cls}` }, x.text);
+  function storyChip(p) {
+    const s = p.story, n = nTelas(s);
+    return el("button", { class: "ksub", type: "button", "aria-label": `Abrir o Stories de ${p.title}`,
+      onclick: () => { openPost = p.id; toStory = true; render(); } },
+      el("span", { class: "sico", "aria-hidden": "true" }),
+      el("span", { class: "ksub-b" }, el("b", {}, `Stories${n ? ` · ${n} ${n === 1 ? "tela" : "telas"}` : ""}`),
+        el("small", {}, [storyWhen(p), s.interactive ? (G.STICKERS[s.sticker_kind]?.label || "interação").toLowerCase() : null].filter(Boolean).join(" · ")),
+        pillEl(storyPill(s))));
   }
 
   function board() {
@@ -127,15 +158,18 @@
   // A fazer → Em produção = pegar · Em produção → A fazer = soltar ·
   // Aprovado → Pronto (agendar) só admin · demais destinos abrem o card na ação.
   // Admin: soltar em Com o cliente / Ajuste / Revisão / Pronto executa a ação real (com confirmação).
+  const pieceIds = (p) => [p, p.story].filter((x) => x && !G.isLocked(x)).map((x) => x.id);
   function dropAction(p, to) {
     const from = column(p); const sk = sub(p);
     if (from === to) return null;
     if (from === "fazer" && to === "producao" && sk !== "espera") return { kind: "claim", take: true };
     if (from === "producao" && to === "fazer" && p.assignee === me.email) return { kind: "claim", take: false };
-    if (me.role === "admin" && sk !== "agendado" && !p.scheduled) {
-      const hasArte = d.all.some((v) => v.post_id === p.id && v.stage === "arte");
-      const sentArte = d.sent.some((v) => v.post_id === p.id && v.stage === "arte");
-      const hasDraft = d.drafts.some((v) => v.post_id === p.id);
+    // Feed já na agenda: o arrastar vale para o Stories do card, se ele ainda estiver solto
+    const target = !G.isLocked(p) ? p : p.story && !G.isLocked(p.story) ? p.story : null;
+    if (me.role === "admin" && sk !== "agendado" && target) {
+      const hasArte = d.all.some((v) => v.post_id === target.id && v.stage === "arte");
+      const sentArte = d.sent.some((v) => v.post_id === target.id && v.stage === "arte");
+      const hasDraft = d.drafts.some((v) => pieceIds(p).includes(v.post_id));
       if (to === "cliente" && hasArte && ["revisao", "ajuste", "producao", "fazer"].includes(from)) return { kind: "send", force: from === "ajuste" };
       if (to === "revisao" && from === "cliente") return { kind: "recall", note: false };
       if (to === "ajuste" && from === "cliente") return { kind: "recall", note: true };
@@ -175,7 +209,7 @@
     if (act.kind === "adjust") {
       const n = await note("Pedir ajuste interno?", "O ajuste vale para a versão mais nova em revisão.");
       if (!n) return null;
-      const drafts = d.drafts.filter((v) => v.post_id === p.id && !v.review_note).sort((a, b) => b.number - a.number);
+      const drafts = d.drafts.filter((v) => (state(p).piece === "stories" ? v.post_id === p.story.id : pieceIds(p).includes(v.post_id)) && !v.review_note).sort((a, b) => b.number - a.number);
       const target = drafts.find((v) => v.stage === "arte") || drafts[0];
       if (!target) throw new Error("Nada em revisão para pedir ajuste");
       await rpc("request_internal_adjust", { p_version: target.id, p_note: n });
@@ -184,7 +218,7 @@
     if (act.kind === "approve") {
       if (!(await G.ask({ title: "Marcar como aprovado?", danger: true, okLabel: "Marcar aprovado",
         text: "Fica registrado como aprovado pela agência, no lugar do cliente. Se a data permitir, o post é agendado sozinho." }))) return null;
-      await rpc("set_post_status", { p_post: p.id, p_status: "aprovado" });
+      await rpc("set_post_status", { p_post: G.isLocked(p) && p.story ? p.story.id : p.id, p_status: "aprovado" });
       return "Post marcado como aprovado ✓";
     }
     return null;
@@ -286,8 +320,11 @@
 
   // ---------- Detalhe do card ----------
   function detail(p) {
-    const st = state(p);
+    const card = state(p);           // o card inteiro, para o topo
+    const st = own(p);               // só o feed, para as seções dele
     const col = st.col;
+    const S = p.story;
+    const inStory = card.piece === "stories";
     const out = msg("");
     const fail = (e) => { out.className = "msg err"; out.textContent = e.message || String(e); };
     const reload = async () => { await load(); render(); };
@@ -315,7 +352,7 @@
     // Etiqueta de uma versão: rascunho interno, com o cliente ou a decisão dele
     const vTag = (v, stage) => {
       if (!v.sent) return { text: "Em revisão interna", cls: "rev" };
-      const dec = lastDecision(p.id, stage, v.id);
+      const dec = lastDecision(v.post_id, stage, v.id);
       if (!dec) return { text: "Com o cliente", cls: "cli" };
       return { text: G.STATUS_LABEL[dec.status] || dec.status, cls: dec.status === "aprovado" ? "ok" : dec.status === "reprovado" ? "bad" : "cli" };
     };
@@ -340,13 +377,13 @@
     const fact = (k, v) => v ? el("div", { class: "kd-fact" }, el("dt", {}, k), el("dd", {}, v)) : null;
     const head = el("header", { class: "kd-head" },
       el("div", { class: "kd-top" },
-        el("span", { class: `kd-status s-${col}` }, SUB[col].label),
-        el("span", { class: "kd-next" }, NEXT[col] || ""),
+        el("span", { class: `kd-status s-${card.col}` }, SUB[card.col].label),
+        el("span", { class: "kd-next" }, inStory ? `Stories: ${({ producao: "subir a arte", ajuste: "ajustar a arte conforme o pedido" })[card.col] || (NEXT[card.col] || "").toLowerCase().replace(/rapha|wilker|letícia/g, (w) => w[0].toUpperCase() + w.slice(1))}` : NEXT[col] || ""),
         el("button", { class: "lb-close inline", type: "button", "aria-label": "Fechar", onclick: closeDetail }, "✕")),
       el("h3", { id: "kd-title" }, p.title),
       el("dl", { class: "kd-facts" },
         fact("Publicação", dateTxt),
-        fact("Formato", `${G.FORMATS[p.format] || p.format}${p.format === "carrossel" && nSlides ? ` · ${nSlides} lâminas` : ""}`),
+        fact("Formato", `${G.formatLabel(p)}${p.format === "carrossel" && nSlides ? ` · ${nSlides} lâminas` : ""}`),
         fact("Editoria", p.editoria ? edName(p.editoria) : "—"),
         el("div", { class: "kd-fact" }, el("dt", {}, "Responsável"),
           el("dd", { class: "kd-owner" }, p.assignee ? GWork.nameOf(d.team, p.assignee) : "Ninguém", take))),
@@ -355,9 +392,9 @@
         adjDec.note || "", st.stage === "arte" && Object.keys(adjDec.slide_notes || {}).length ? el("div", { class: "msg" }, "Os ajustes de cada lâmina aparecem junto dela, na arte.") : null) : null,
       st.internal ? el("div", { class: "content-box alert" },
         el("span", { class: "eyebrow" }, `Ajuste pedido pelo Rapha · ${st.stage === "copy" ? "texto e legenda" : "arte"}`), st.internal.review_note) : null,
-      me.role === "admin" && col === "ajuste"
+      me.role === "admin" && card.col === "ajuste"
         ? GWork.forceSendPanel(sb, p, async (t) => { await reload(); toast(t); }) : null,
-      me.role === "admin" && col === "cliente"
+      me.role === "admin" && (col === "cliente" || (S && G.storyState(d, S).col === "cliente"))
         ? GWork.recallPanel(sb, p, async (t) => { await reload(); toast(t); }) : null,
       me.role === "admin" && ["aprovado", "agendado"].includes(col)
         ? GWork.schedulePanel(sb, p, async (on) => { await load(); render(); toast(on ? "Post agendado" : "Agendamento removido"); }) : null);
@@ -393,7 +430,7 @@
       draftNote: isAdmin ? " · OK interno, liberado para o time" : undefined,
       onDone: async (t) => { await reload(); toast(t); },
     }) : null;
-    const review = isAdmin ? GWork.reviewPanel({ sb, post: p, all: d.all, urls: d.urls, team: d.team,
+    const review = isAdmin ? GWork.reviewPanel({ sb, post: p, all: d.all, urls: d.urls, team: d.team, decisions: d.decisions,
       onChange: async (t) => { await reload(); toast(t); } }) : null;
 
     // ---------- Esquerda: texto da arte e legenda ----------
@@ -430,12 +467,158 @@
     return el("aside", { class: "kdetail kd", role: "dialog", "aria-modal": "true", "aria-labelledby": "kd-title" },
       head, refsSlot, brief,
       review ? el("section", { class: "kd-block" }, review) : null,
+      S ? pieceHead(p, st, reload) : null,
       el("div", { class: "kd-body" }, left, right),
       sendBar,
+      S ? storySection(p, { month, fn, reload, tagEl: (v, stage) => tagEl(v, stage) })
+        : isAdmin && p.format !== "stories" && !G.isOut(p) ? el("div", { class: "kd-subwrap" }, addStoryBtn(p, reload))
+        : p.format === "stories" ? el("div", { class: "kd-subwrap" }, el("div", { class: "sub sub-pad" }, interactionBox(p, reload, G.isOut(p)), manualBox(p, p, reload))) : null,
       el("section", { class: "kd-block kd-comments" }, el("span", { class: "eyebrow" }, "Comentários internos"),
         GWork.comments(sb, d.comments, d.team, p.id, reload)),
       out);
   }
+
+  // ---------- Post casado: seções do card aberto ----------
+  let toStory = false; // abriu o card pelo Stories: rola até ele
+  const CHEV = () => { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); s.setAttribute("viewBox", "0 0 12 12"); s.setAttribute("class", "chev"); s.setAttribute("aria-hidden", "true");
+    const q = document.createElementNS(s.namespaceURI, "path"); q.setAttribute("d", "M2 4l4 4 4-4"); s.append(q); return s; };
+  // Salva pela função do banco; o card recarrega no lugar. Erro volta para a tela e recarrega o valor real.
+  async function save(fn, args, ok, reload) {
+    const { error } = await sb.rpc(fn, args);
+    if (error) toast(error.message, true);
+    await reload();
+    if (!error && ok) toast(ok);
+  }
+
+  function pieceHead(p, st, reload) {
+    const day = G.fmtDate(p.post_date).toLocaleDateString("pt-BR", { weekday: "short", day: "numeric", month: "long" });
+    let time = null;
+    if (p.scheduled_at) time = el("span", {}, `${G.isOut(p) ? "Saiu em" : "Sai em"} ${GWork.when(p.scheduled_at)}`);
+    else if (me.role === "admin" && !G.isOut(p)) {
+      const inp = el("input", { type: "time", value: String(p.planned_time || d.feedTime || "").slice(0, 5), "aria-label": `Horário do feed, ${day}` });
+      inp.addEventListener("change", () => inp.value && save("set_planned_time", { p_post: p.id, p_time: inp.value }, "Horário do feed salvo", reload));
+      time = [el("span", {}, p.planned_time ? "Horário escolhido por você" : "Horário sugerido pelo sistema"), el("label", {}, day, inp)];
+    }
+    const sk = SUB[st.col];
+    return el("div", { class: "piece-h" }, el("h4", {}, "Feed"), pillEl({ cls: `c-${sk.col}`, text: st.col === "agendado" ? GWork.schedLabel(p) : sk.label }), el("div", { class: "ftime" }, time));
+  }
+
+  function addStoryBtn(p, reload) {
+    return el("button", { class: "addrow", type: "button", onclick: async (e) => {
+      e.currentTarget.disabled = true; toStory = true;
+      await save("add_story", { p_feed: p.id }, "Stories adicionado ao card", reload);
+    } }, el("b", {}, "Adicionar Stories a este post"), el("span", {}, "Fica no mesmo card, com arte e horário próprios."));
+  }
+
+  // Checkbox de interação: com ela, o sistema nunca publica (a API da Meta não aceita figurinhas)
+  function interactionBox(s, reload, locked) {
+    const admin = me.role === "admin";
+    const kind = s.sticker_kind || "link";
+    if (!admin || locked) return s.interactive ? el("div", { class: "res mano" }, el("b", {}, `Tem interação: ${(G.STICKERS[s.sticker_kind]?.label || "figurinha").toLowerCase()}`),
+      s.sticker_detail || "Quem posta coloca a figurinha no Instagram. Deixe espaço livre para ela na arte.") : null;
+    const put = (args, ok) => save("set_interaction", { p_post: s.id, p_on: true, p_kind: kind, p_detail: s.sticker_detail, ...args }, ok, reload);
+    const box = el("input", { type: "checkbox", checked: s.interactive });
+    box.addEventListener("change", () => put(box.checked ? {} : { p_on: false, p_kind: null, p_detail: null }, box.checked ? "Este Stories vai ser postado à mão" : "O sistema volta a publicar este Stories"));
+    const detail = el("input", { type: "text", maxlength: "300", id: `fig-${s.id}`, value: s.sticker_detail || "", placeholder: G.STICKERS[kind].hint });
+    detail.addEventListener("change", () => put({ p_detail: detail.value }, "Figurinha salva"));
+    return el("div", { class: `inter${s.interactive ? " on" : ""}` },
+      el("label", { class: "inter-l" }, box, el("b", {}, "Este Stories tem interação"), el("span", {}, "Enquete, link, caixa de perguntas ou outra figurinha do Instagram.")),
+      s.interactive ? el("div", { class: "inter-x" },
+        el("div", { class: "fld" }, el("span", { class: "lb" }, "Qual"),
+          GWork.seg(Object.entries(G.STICKERS).map(([k, x]) => [k, x.label]), kind, (k) => put({ p_kind: k }, "Figurinha salva"), "Tipo de interação")),
+        el("div", { class: "fld" }, el("label", { for: `fig-${s.id}` }, "O que colocar na figurinha"), detail)) : null);
+  }
+
+  // Reserva do Rapha: o caminho normal é o cliente baixar a tela e marcar "Já postei"
+  function manualBox(s, feed, reload) {
+    if (me.role !== "admin" || !s.interactive || !s.scheduled) return null;
+    const done = s.publish_status === "publicado";
+    if (s.publish_status !== "manual" && !done) return null;
+    const t = new Date(s.scheduled_at);
+    const text = `Oi! O Stories de "${s.title}" é com vocês: ${t <= new Date() ? "já está na hora de postar" : `sai em ${G.dayLong(t)}, às ${G.hm(t)}`}. A tela para baixar e o que colocar na figurinha estão aqui: `;
+    const url = d.clientLink ? d.clientLink.replace("#k=", `&p=${feed.id}#k=`) : null;
+    return el("div", { class: "manual" },
+      done ? el("p", { class: "msg okk" }, "Marcado como postado.") : null,
+      el("div", { class: "row" },
+        !done && url ? el("a", { class: "btn dark", href: `https://wa.me/?text=${encodeURIComponent(text + url)}`, target: "_blank", rel: "noopener noreferrer" }, "Avisar no WhatsApp") : null,
+        G.publishToggle(sb, s, reload, ["Marcar como postado", "Desmarcar"])),
+      !done && !url ? el("p", { class: "msg" }, "Para avisar pelo WhatsApp, gere o link do cliente deste mês no painel.") : null);
+  }
+
+  function storySection(p, { month, fn, reload, tagEl }) {
+    const s = p.story, admin = me.role === "admin", out = G.isOut(s);
+    const st = G.storyState(d, s);
+    const arte = G.latestVersion(d.all, s.id, "arte"), copy = G.latestVersion(d.all, s.id, "copy");
+    const pill = storyPill(s);
+    const editable = !s.scheduled && !out && !["cliente", "aprovado"].includes(st.col);
+    const mayCopy = editable && fn !== "arte", mayArte = editable && fn !== "copy";
+    const cmp = mayCopy || mayArte ? GWork.composer({
+      sb, post: s, slug: month.slug, getVersions: () => d.all, prefill: copy, showCopy: mayCopy, showArte: mayArte, sent: false,
+      sendLabel: admin ? "Salvar Stories" : "Enviar Stories para aprovação",
+      draftNote: admin ? " · OK interno, liberado para o time" : undefined,
+      onDone: async (t) => { await reload(); toast(t); },
+    }) : null;
+
+    // Pedido de ajuste, do cliente ou do Rapha
+    const sent = G.latestVersion(d.sent, s.id, "arte");
+    const dec = st.col === "ajuste" && !st.internal && sent ? lastDecision(s.id, "arte", sent.id) : null;
+    const pedido = st.internal ? ["Ajuste pedido pelo Rapha", st.internal.review_note] : dec ? ["Ajuste pedido pelo cliente", dec.note] : null;
+
+    const paths = arte?.asset_paths || [];
+    const telas = paths.length ? el("ol", { class: "telas" }, paths.map((path, i) => el("li", { class: "tela" },
+      GWork.isVideo(path) ? el("video", { src: d.urls[path], controls: true, preload: "metadata" })
+        : el("button", { type: "button", class: "thumb-zoom", "aria-label": `Ampliar tela ${i + 1}`, onclick: () => G.lightbox(paths, i, d.urls) }, el("img", { src: d.urls[path], alt: "", loading: "lazy" })),
+      `Tela ${i + 1}`))) : null;
+    const left = el("div", { class: "sub-col" },
+      pedido ? el("div", { class: "content-box alert" }, el("span", { class: "eyebrow" }, pedido[0]), pedido[1] || "") : null,
+      arte ? el("div", { class: "fld" }, el("span", { class: "lb row" }, "Telas, na ordem em que saem", tagEl(arte, "arte")), telas)
+        : mayArte ? null : el("p", { class: "msg" }, "Nenhuma tela enviada ainda."),
+      mayArte ? cmp.arteEl : null,
+      mayCopy ? cmp.copyEl : copy?.copy_text ? el("div", { class: "fld" }, el("span", { class: "lb" }, "Texto das telas"), el("div", { class: "kd-text" }, copy.copy_text)) : null,
+      cmp ? cmp.actions : null);
+
+    // Horário: preset contado do feed, ou data fixa
+    const t = G.storyTime(p, d.feedTime);
+    const when = t ? `${G.dayLong(t)}, às ${G.hm(t)}` : null;
+    const fixed = !!s.story_at;
+    const pick = (o, at = null) => save("set_story_time", { p_feed: p.id, p_offset: o, p_at: at }, "Horário do Stories salvo", reload);
+    let horario = null;
+    if (admin && !out) {
+      const sp = (dt) => new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "short" }).format(dt).split(" ");
+      const [d0, h0] = sp(t || new Date(`${p.post_date}T13:00:00-03:00`));
+      const di = el("input", { type: "date", value: d0, "aria-label": "Dia do Stories" }), ti = el("input", { type: "time", value: h0, "aria-label": "Hora do Stories" });
+      const other = el("div", { class: "dt", hidden: !fixed }, di, ti,
+        el("button", { class: "btn ghost", type: "button", onclick: () => di.value && ti.value && pick(null, `${di.value}T${ti.value}:00-03:00`) }, "Salvar data"));
+      horario = el("div", { class: "fld" }, el("span", { class: "lb" }, "Quando sai, contando do feed"),
+        GWork.seg([[0, "Juntos"], [60, "1h depois"], [120, "2h depois"], ["x", "Outra data"]], fixed ? "x" : s.story_offset,
+          (v) => { if (v === "x") { other.hidden = false; di.focus(); } else pick(v); }, "Horário do Stories"),
+        other, el("span", { class: "hint" }, fixed ? "Data fixa. Se o horário do feed mudar, este continua igual."
+          : `${when ? `Sai em ${when}.` : ""} Se o horário do feed mudar, este muda junto.`));
+    } else horario = el("p", { class: "msg" }, when ? `${out ? "Horário marcado:" : "Sai em"} ${when}.` : `${OFFSET[s.story_offset] || "Data própria"}.`);
+
+    const quando = when ? `Em ${when}` : "No horário combinado";
+    const res = out ? null : s.interactive
+      ? el("div", { class: "res mano" }, el("b", {}, "O sistema não publica este Stories"), `${quando}, Wilker ou Letícia postam pelo celular. A tela para baixar e o texto da figurinha aparecem no link de aprovação.`)
+      : el("div", { class: "res" }, el("b", {}, "O sistema publica sozinho"), `${quando}, se o cliente já tiver aprovado e o feed tiver saído.`);
+    const right = el("div", { class: "sub-col" }, horario, interactionBox(s, reload, out), admin || !s.interactive ? res : null,
+      admin && s.publish_status === "erro" ? GWork.schedulePanel(sb, s, async () => { await reload(); toast("Stories reagendado"); }) : null,
+      manualBox(s, p, reload));
+
+    const body = el("div", { id: `sub-${s.id}` }, el("div", { class: "sub-body" }, left, right),
+      admin && !out ? el("div", { class: "sub-foot" }, el("button", { class: "linkbtn", type: "button", onclick: async () => {
+        if (!(await G.ask({ title: "Tirar o Stories deste post?", text: paths.length ? "A arte, o texto e o histórico do Stories saem junto. O feed continua como está." : "O feed continua como está.", okLabel: "Tirar Stories", danger: true }))) return;
+        await save("remove_story", { p_feed: p.id }, "Stories tirado do card", reload);
+      } }, "Tirar o Stories deste post")) : null);
+    body.hidden = subClosed.has(p.id);
+    const head = el("button", { class: "sub-head", type: "button", "aria-expanded": String(!body.hidden), "aria-controls": body.id, onclick: () => {
+      body.hidden = !body.hidden; head.setAttribute("aria-expanded", String(!body.hidden));
+      body.hidden ? subClosed.add(p.id) : subClosed.delete(p.id);
+    } }, el("span", { class: "sico", "aria-hidden": "true" }), el("strong", {}, "Stories"), pillEl(pill),
+      s.interactive && pill.cls !== "c-mao" && !out ? pillEl({ cls: "c-mao", text: "Postar à mão" }) : null,
+      el("span", { class: "when" }, storyWhen(p)), CHEV());
+    return el("div", { class: "kd-subwrap" }, el("section", { class: "sub", "aria-label": "Stories do post" }, head, body));
+  }
+  const subClosed = new Set(); // sub cards fechados à mão (sobrevive ao re-render)
 
   // Carrossel: setas, contador, pontos e o ajuste do cliente em cima de cada lâmina
   function carousel(paths, notes) {
@@ -524,6 +707,8 @@
     if (p && wasOpen) app.querySelector(".kshade").scrollTop = keepScroll;
     if (p) G.trapFocus(app.querySelector(".kshade"));
     if (p && !wasOpen) app.querySelector(".kdetail .lb-close")?.focus();
+    if (p && toStory) { subClosed.delete(p.id); const s = app.querySelector(".kd-subwrap"); if (s) requestAnimationFrame(() => s.scrollIntoView({ block: "start", behavior: reduce() || wasOpen ? "auto" : "smooth" })); }
+    toStory = false;
   }
 
   // ?mes=slug&post=id: link direto para um card aberto
