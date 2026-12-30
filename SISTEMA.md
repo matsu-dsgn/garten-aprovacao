@@ -95,7 +95,7 @@ Admin ──► Edge Function "relatorio" ──► congela números do mês
 ### 4.2 Link do cliente
 - **Gerar novo link** (token mostrado uma única vez; no banco fica só o hash).
 - **Revogar link** a qualquer momento.
-- "Copiar link do post" abre a página direto no card.
+- "Copiar link do post" abre só aquele post, com saída para o mês inteiro.
 
 ### 4.3 Regras de aprovação (garantidas no servidor)
 - Wilker e Letícia têm o **mesmo peso**: qualquer um aprova ou pede ajuste; vale a última resposta.

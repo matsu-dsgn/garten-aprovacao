@@ -40,7 +40,7 @@ O mix ideal do mês (em %) e o motivo são definidos em "Dados do mês" no paine
 Posts fora do calendário. Criados em "⚡ Nova oportunidade" no painel: pulam a pauta, o cliente aprova o post pronto (copy + arte).
 Origem "Pedido do cliente" + prazo de resposta mostra contagem regressiva no card. Não entram no ideal × planejado.
 No JSON: `"kind":"oportunidade","origin":"cliente"`.
-"Copiar link do post" gera um link que abre a página direto no card (usa o link do mês salvo neste navegador).
+"Copiar link do post" gera um link que abre só aquele post, em formato de publicação (arte, legenda e resposta), com "Ver o mês inteiro" no topo (usa o link do mês salvo neste navegador).
 
 ## Editorias sazonais
 `13-e-fim-de-ano` (prédio em portal) só aparece no mês em que tiver % no mix ideal ou algum post.
