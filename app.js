@@ -353,7 +353,7 @@
       if (!actor) { msg.className = "msg err"; msg.textContent = "Quem está respondendo?"; return; }
       if (status === "reprovado" && note.value.trim().length < 3) { msg.className = "msg err"; msg.textContent = "Conte o que precisa ajustar."; note.focus(); return; }
       const slide_notes = {};
-      form.closest(".card-side")?.querySelectorAll("textarea[data-slide]").forEach((t) => {
+      form.closest(".card-side, .sv")?.querySelectorAll("textarea[data-slide]").forEach((t) => {
         if (t.value.trim()) slide_notes[t.dataset.slide] = t.value.trim();
       });
       ok.disabled = bad.disabled = true; msg.textContent = "Salvando…";
@@ -366,15 +366,27 @@
         if (!reduce) await new Promise((r) => setTimeout(r, 520));
         refresh(post.id);
         document.querySelector(`#post-${post.id} .decided`)?.classList.add("just");
+        if (solo) G.scrollTo(0); // a confirmação fica logo abaixo do cabeçalho
         const next = document.querySelector("#dock .btn.dark");
         if (next && !next.disabled) next.classList.add("nudge");
       } catch (e) { msg.className = "msg err"; msg.textContent = e.message; ok.disabled = bad.disabled = false; }
     }
     ok.addEventListener("click", () => send("aprovado"));
-    bad.addEventListener("click", () => send("reprovado"));
+    bad.addEventListener("click", () => {
+      // No link de um post o campo de observação só aparece quando pedem ajuste
+      if (solo && !form.classList.contains("is-adjusting")) { setAdjusting(true); note.focus({ preventScroll: true }); return; }
+      send("reprovado");
+    });
+    const back = solo ? el("button", { class: "btn ghost", type: "button", onclick: () => { setAdjusting(false); bad.focus(); } }, "Voltar") : null;
+    function setAdjusting(on) {
+      form.classList.toggle("is-adjusting", on);
+      form.closest(".sv")?.classList.toggle("is-adjusting", on);
+      bad.textContent = on ? "Enviar ajuste" : "Pedir ajuste";
+      msg.className = "msg"; msg.textContent = "";
+    }
     const form = el("div", { class: "decide" },
       el("div", { class: "eyebrow" }, "Resposta da Garten"),
-      el("div", { class: "who" }, whoBtns), note, el("div", { class: "decide-row" }, ok, bad), msg);
+      el("div", { class: "who", role: "group", "aria-label": "Quem está respondendo" }, whoBtns), note, el("div", { class: "decide-row" }, ok, back, bad), msg);
     const last = st.last;
     if (!last || last.status === "contestado" || last.status === "pendente") return form;
 
@@ -397,6 +409,11 @@
       wrap.replaceChildren(form);
     });
     return wrap;
+  }
+
+  function statusPill(post) {
+    const cs = G.calStatus(data, post), summ = G.postSummary(data, post);
+    return el("span", { class: `pill ${cs}` }, cs === "agendado" ? "Agendado" : cs === "publicado" ? "Publicado" : LABEL[summ] || summ);
   }
 
   function card(post) {
@@ -429,11 +446,10 @@
 
     const checklist = post.checklist || [];
     // Regra: aprovado, agendado ou publicado começa fechado; o resto (sua vez, ajuste, discussão, em produção) aberto
-    const summ = G.postSummary(data, post);
     const cs = G.calStatus(data, post);
-    const open = solo ? true : post.id in openCards ? openCards[post.id] : !["aprovado", "agendado", "publicado"].includes(cs);
-    const pill = el("span", { class: `pill ${cs}` }, cs === "agendado" ? "Agendado" : cs === "publicado" ? "Publicado" : LABEL[summ] || summ);
-    const toggle = solo ? pill : el("button", { class: "card-toggle", type: "button", "aria-expanded": String(open), "aria-controls": `post-${post.id}`,
+    const open = post.id in openCards ? openCards[post.id] : !["aprovado", "agendado", "publicado"].includes(cs);
+    const pill = statusPill(post);
+    const toggle = el("button", { class: "card-toggle", type: "button", "aria-expanded": String(open), "aria-controls": `post-${post.id}`,
       onclick: () => toggleCard(post.id, !open) },
       pill,
       el("span", { class: "card-toggle-txt" }, open ? "Recolher" : "Ver post"), el("i", { "aria-hidden": "true" }, "⌄"));
@@ -530,20 +546,117 @@
   function refresh(postId) {
     const post = data.posts.find((p) => p.id === postId);
     const old = document.getElementById(`post-${postId}`);
-    if (post && old) { const n = card(post); n.classList.add("in"); old.replaceWith(n); }
+    if (post && old) { const n = solo ? soloView(post) : card(post); n.classList.add("in"); old.replaceWith(n); }
     const cal = document.getElementById("calendario"); const nc = calendar();
     if (cal && nc) { nc.classList.add("in"); cal.replaceWith(nc); applyCalendarFilter(); }
     document.getElementById("dock")?.replaceWith(dock());
     document.getElementById("todo")?.replaceWith(todo());
   }
 
-  // Link de um post: só o card, no topo, sem hero, calendário nem barra do mês
+  // ---------- Link de um post: a página é a publicação ----------
+  // Arte em destaque, legenda como o seguidor vai ler e a resposta sempre à mão.
+  let soloAt = 0;             // lâmina aberta (sobrevive ao re-render)
+  const soloSeen = new Set(); // lâminas já vistas nesta visita
+
+  function soloMedia(post, version, answering) {
+    const all = version.asset_paths || [];
+    const paths = post.format === "carrossel" ? all : all.slice(0, 1);
+    const many = paths.length > 1;
+    const track = el("div", { class: "sv-track", tabindex: many ? "0" : null, role: "group", "aria-label": many ? `Lâminas do carrossel, ${paths.length} no total` : "Arte do post" },
+      paths.map((p, i) => el("div", { class: "sv-slide" }, /\.mp4$/i.test(p)
+        ? el("video", { src: data.urls[p], controls: true, playsinline: true, preload: "metadata" })
+        : el("button", { type: "button", class: "sv-zoom", "aria-label": many ? `Ampliar lâmina ${i + 1}` : "Ampliar arte", onclick: () => lightbox(paths, i) },
+          el("img", { src: data.urls[p], alt: many ? `Lâmina ${i + 1}` : post.title })))));
+    const media = el("div", { class: `sv-art${["reels", "stories"].includes(post.format) ? " tall" : ""}` }, el("div", { class: "sv-stage" }, track));
+    if (!many) return { media, notes: null, left: null };
+
+    const go = (i) => track.scrollTo({ left: Math.max(0, Math.min(paths.length - 1, i)) * track.clientWidth, behavior: reduce ? "auto" : "smooth" });
+    const prev = el("button", { type: "button", class: "sv-nav prev", "aria-label": "Lâmina anterior", onclick: () => go(soloAt - 1) }, "‹");
+    const next = el("button", { type: "button", class: "sv-nav next", "aria-label": "Próxima lâmina", onclick: () => go(soloAt + 1) }, "›");
+    const count = el("span", { class: "sv-count" });
+    const dots = paths.map((_, i) => el("button", { type: "button", class: "kc-dot", "aria-label": `Ir para lâmina ${i + 1}`, onclick: () => go(i) }));
+    media.firstChild.append(prev, next, count);
+    media.append(el("div", { class: "sv-dots" }, dots));
+    // Observação por lâmina: um campo por vez, o da lâmina que está na tela
+    const notes = answering ? el("div", { class: "sv-notes" }, paths.map((_, i) =>
+      el("textarea", { "data-slide": String(i), maxlength: "500", placeholder: `Só da lâmina ${i + 1} (opcional)`, "aria-label": `Observação da lâmina ${i + 1}` }))) : null;
+    const left = answering ? el("p", { class: "sv-left", role: "status" }) : null;
+    const paint = () => {
+      soloSeen.add(soloAt);
+      count.textContent = `${soloAt + 1}/${paths.length}`;
+      prev.disabled = soloAt === 0; next.disabled = soloAt === paths.length - 1;
+      dots.forEach((d, i) => { d.classList.toggle("on", i === soloAt); i === soloAt ? d.setAttribute("aria-current", "true") : d.removeAttribute("aria-current"); });
+      if (notes) [...notes.children].forEach((t, i) => { t.hidden = i !== soloAt; });
+      if (left) {
+        const n = paths.filter((_, i) => !soloSeen.has(i)).length;
+        const text = n ? (n === 1 ? "Falta 1 lâmina para ver" : `Faltam ${n} lâminas para ver`) : "";
+        if (left.textContent !== text) left.textContent = text;
+      }
+    };
+    let raf = 0;
+    track.addEventListener("scroll", () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => {
+      const i = Math.round(track.scrollLeft / Math.max(1, track.clientWidth));
+      if (i !== soloAt) { soloAt = i; paint(); }
+    }); });
+    track.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight") { e.preventDefault(); go(soloAt + 1); }
+      if (e.key === "ArrowLeft") { e.preventDefault(); go(soloAt - 1); }
+    });
+    soloAt = Math.min(soloAt, paths.length - 1);
+    paint();
+    if (soloAt) { const i = soloAt; requestAnimationFrame(() => { track.scrollLeft = i * track.clientWidth; }); }
+    return { media, notes, left };
+  }
+
+  function soloView(post) {
+    const arte = G.stageState(data, post, "arte");
+    const stage = isOpp(post) || arte.version ? "arte" : "pauta";
+    const st = stage === "arte" ? arte : G.stageState(data, post, "pauta");
+    const caption = G.latestVersion(data.versions, post.id, "copy")?.caption_text;
+    const day = G.fmtDate(post.post_date).toLocaleDateString("pt-BR", { day: "numeric", month: "long" });
+    const when = post.publish_status === "publicado" ? `publicado em ${day}` : post.scheduled ? `agendado para ${day}` : `sai em ${day}`;
+    const answering = !post.scheduled && !["aprovado", "reprovado"].includes(st.last?.status);
+    const m = stage === "arte" && st.version ? soloMedia(post, st.version, !post.scheduled) : null;
+
+    const checklist = post.checklist || [];
+    const brief = [
+      post.objective ? el("p", {}, el("b", {}, "Objetivo: "), post.objective) : null,
+      post.direction ? el("p", { class: "sv-pre" }, post.direction) : null,
+      checklist.length ? el("div", {}, el("b", {}, "O que precisa constar na peça"), el("ul", {}, checklist.map((c) => el("li", {}, c)))) : null,
+      G.refsView(post.refs, data.urls, (paths, i) => lightbox(paths, i)),
+    ].filter(Boolean);
+
+    const head = el("div", { class: "sv-head" },
+      el("span", { class: "sv-avatar" }, el("img", { src: "assets/simbolo-solido.svg", alt: "" })),
+      el("div", {}, el("b", {}, "garten"),
+        el("span", {}, [G.FORMATS[post.format] || post.format, when, st.version?.number > 1 ? `versão ${st.version.number}` : null].filter(Boolean).join(" · "))),
+      statusPill(post));
+    const decision = decideForm(post, stage, st);
+    const form = decision?.matches(".decide") ? decision : decision?.querySelector(".decide");
+    if (m && form) form.querySelector(".decide-row").before(...[m.notes].filter(Boolean));
+    if (m?.left && form) form.prepend(m.left);
+
+    const body = el("div", { class: "sv-body" },
+      deadlineChip(post),
+      m && caption ? el("div", { class: "sv-pre sv-caption" }, caption) : null,
+      m && brief.length ? el("details", { class: "sv-brief" }, el("summary", {}, "Ver briefing"), el("div", {}, el("p", { class: "sv-title" }, post.title), brief)) : null,
+      !m && stage === "arte" ? el("p", {}, "Estamos finalizando este post. Ele aparece aqui pronto para aprovação.") : null,
+      !m && stage === "pauta" ? el("p", {}, st.status === "aprovado" ? "Pauta aprovada. O post com a legenda aparece aqui quando estiver pronto." : "Aprovem o tema e o direcional. Depois vem o post pronto, com a legenda.") : null,
+      st.last?.status === "contestado" ? el("p", { class: "msg" }, "A agência contestou o ajuste. Veja o argumento no histórico e decida de novo.") : null,
+      G.historyList(data, st.decisions),
+      adminSb ? G.statusSelect(adminSb, data, post, async () => {
+        data = { ...data, ...(await api("GET")) }; refresh(post.id);
+      }) : null);
+
+    return el("article", { class: `sv${m ? "" : " no-art"}${answering ? "" : " is-answered"}`, id: `post-${post.id}` },
+      m ? m.media : el("div", { class: "sv-sheet" }, el("h2", {}, post.title), brief),
+      el("div", { class: "sv-side" }, head, body, decision ? el("div", { class: "sv-decision" }, decision) : null));
+  }
+
   function renderSolo() {
-    app.replaceChildren(el("section", { class: "wrap solo" },
-      el("h1", { class: "sr-only" }, `Aprovação de post · ${data.month.title}`),
-      el("div", { class: "cards" }, card(solo)),
-      el("a", { class: "solo-month", href: monthHref() }, "Ver o mês inteiro")));
-    observe();
+    document.body.classList.add("is-solo");
+    document.getElementById("top-actions").prepend(el("a", { class: "solo-month", href: monthHref() }, "Ver o mês inteiro"));
+    app.replaceChildren(el("main", { class: "wrap solo" }, el("h1", { class: "sr-only" }, solo.title), soloView(solo)));
   }
 
   function render() {
