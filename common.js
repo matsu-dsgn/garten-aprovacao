@@ -229,6 +229,8 @@ window.G = (() => {
     return { col: "espera" };
   }
 
+  const coverPending = (v) => !!v && !v.sent && (v.cover_options || []).length > 1 && !v.cover_choice;
+
   // O post está completo para ir ao cliente? Arte sempre; texto e legenda também, menos no Stories.
   // Mesma regra do send_post no banco (lá é a que vale).
   function readiness(all, p) {
@@ -236,7 +238,10 @@ window.G = (() => {
     const sentMax = (stage) => Math.max(0, ...all.filter((v) => v.post_id === p.id && v.stage === stage && v.sent).map((v) => v.number));
     const copy = last("copy"), arte = last("arte");
     const falta = [];
-    if (!arte || !(arte.asset_paths || []).length) falta.push("arte");
+    // Várias opções de capa/arte: falta o admin marcar qual vai (o banco também trava)
+    const escolha = coverPending(arte) ? `escolher a ${p.format === "carrossel" ? "capa" : "arte"}` : null;
+    if (escolha) falta.push(escolha);
+    else if (!arte || !(arte.asset_paths || []).length) falta.push("arte");
     if (p.format !== "stories") {
       if (!copy || !(copy.copy_text || "").trim()) falta.push("texto da arte");
       if (!copy || !(copy.caption_text || "").trim()) falta.push("legenda");
@@ -245,9 +250,9 @@ window.G = (() => {
     const novo = (copy?.number || 0) > sentMax("copy") || (arte?.number || 0) > sentMax("arte");
     // Por parte: copy e arte podem ir ao cliente separadas
     const part = (stage, v, missing) => ({ ok: !missing.length && !!v && !(v.sent === false && v.review_note) && (v?.number || 0) > sentMax(stage), falta: missing, ajuste: !!(v && !v.sent && v.review_note), novo: (v?.number || 0) > sentMax(stage) });
-    const copyFalta = falta.filter((f) => f !== "arte");
+    const copyFalta = falta.filter((f) => f !== "arte" && f !== escolha);
     if (p.format === "stories" && (!copy || !(copy.copy_text || "").trim())) copyFalta.push("texto da arte");
-    const parts = { copy: part("copy", copy, copyFalta), arte: part("arte", arte, falta.filter((f) => f === "arte")) };
+    const parts = { copy: part("copy", copy, copyFalta), arte: part("arte", arte, falta.filter((f) => f === "arte" || f === escolha)) };
     return { ok: !falta.length && !ajuste && novo, falta, ajuste, novo, parts };
   }
 
@@ -488,5 +493,5 @@ window.G = (() => {
     box.querySelector(".lb-close").focus();
   }
 
-  return { lightbox, scrollTo, calStatus, calLegend, refsView, isHttp, refHost, statusSelect, publishToggle, leave, trapFocus, toast, ask, skeleton, reduceMotion, readiness, radarImpacto, radarScope, radarStatus, groupByPeriod, groupedList, KANBAN_SUB, kanbanState, radarTiming, radarEmpty, icon, navLink, STAGES, FORMATS, STATUS_LABEL, el, latestVersion, stageState, pauteLocked, postSummary, fmtDate, MONTHS, DOW, when, actorName, historyList, logoMark };
+  return { lightbox, scrollTo, calStatus, calLegend, refsView, isHttp, refHost, statusSelect, publishToggle, leave, trapFocus, toast, ask, skeleton, reduceMotion, readiness, coverPending, radarImpacto, radarScope, radarStatus, groupByPeriod, groupedList, KANBAN_SUB, kanbanState, radarTiming, radarEmpty, icon, navLink, STAGES, FORMATS, STATUS_LABEL, el, latestVersion, stageState, pauteLocked, postSummary, fmtDate, MONTHS, DOW, when, actorName, historyList, logoMark };
 })();

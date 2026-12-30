@@ -5,6 +5,14 @@ window.GWork = (() => {
   const MAX_FILE = 15 * 1024 * 1024;
   const TYPES = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "video/mp4": "mp4" };
 
+  const UPLOAD_TYPES = ["image/png", "image/jpeg", "video/mp4"]; // WEBP não: o Instagram não publica
+  const MAX_ARTES = 10; // limite do Instagram por post
+  const MAX_OPTIONS = 5; // mesmo limite do banco (versions_cover_regras)
+  const optLetter = (i) => String.fromCharCode(65 + i);
+  const isVideo = (path) => /\.mp4$/i.test(path || "");
+  // Todos os arquivos de uma versão, inclusive as opções que o cliente não vê
+  const pathsOf = (v) => [...new Set([...(v.asset_paths || []), ...(v.cover_options || [])])];
+
   async function signed(sb, paths) {
     if (!paths.length) return {};
     const { data } = await sb.storage.from("artes").createSignedUrls(paths, 3600);
@@ -17,9 +25,11 @@ window.GWork = (() => {
     if (v.stage === "copy") return el("div", { class: "stack-0" },
       el("div", { class: "content-box" }, el("span", { class: "eyebrow" }, "Texto da arte"), v.copy_text || ""),
       v.caption_text ? el("div", { class: "content-box" }, el("span", { class: "eyebrow" }, "Legenda"), v.caption_text) : null);
-    return el("div", { class: "thumbs" }, (v.asset_paths || []).map((p) => /\.mp4$/i.test(p)
+    // Sem escolha feita, mostra também as opções; depois, só o que vale
+    const list = G.coverPending(v) ? [...v.cover_options, ...(v.asset_paths || [])] : (v.asset_paths || []);
+    return el("div", { class: "thumbs" }, list.map((p) => /\.mp4$/i.test(p)
       ? el("video", { src: urls[p], controls: true, preload: "metadata" })
-      : el("button", { type: "button", class: "thumb-zoom", "aria-label": "Ampliar arte", onclick: () => G.lightbox(v.asset_paths, v.asset_paths.indexOf(p), urls) },
+      : el("button", { type: "button", class: "thumb-zoom", "aria-label": "Ampliar arte", onclick: () => G.lightbox(list, list.indexOf(p), urls) },
           el("img", { src: urls[p], alt: "", loading: "lazy" }))));
   }
 
@@ -59,50 +69,43 @@ window.GWork = (() => {
     return null;
   }
 
-  // Sobe arte. sent=false manda para revisão interna; admin pode mandar direto ao cliente
-  // isOptions: as imagens são variações alternativas de uma arte estática (o Rapha escolhe uma),
-  // não lâminas de um carrossel. Só faz sentido para post.format !== "carrossel".
-  async function uploadArte(sb, { slug, post, allVersions, files, sent, isOptions, onProgress }) {
-    const list = [...files];
-    if (!list.length || list.length > 10) throw new Error("Envie de 1 a 10 arquivos (limite do Instagram).");
-    for (const f of list) {
+  // Sobe arte como versão nova. Com mais de uma opção de capa (ou de arte, no post de feed), as opções vão em
+  // cover_options e só a escolhida entra em asset_paths, depois, pela mão do admin (choose_cover no banco).
+  async function uploadArte(sb, { slug, post, allVersions, options, slides, sent, onProgress }) {
+    const total = options.length + slides.length;
+    if (!total || Math.min(options.length, 1) + slides.length > MAX_ARTES) throw new Error(`Envie de 1 a ${MAX_ARTES} artes (limite do Instagram).`);
+    for (const f of [...options, ...slides]) {
       if (f.size > MAX_FILE) throw new Error(`${f.name}: máximo 15 MB.`);
-      const real = await sniff(f);
-      if (!real || !TYPES[real] || real !== f.type) throw new Error(`${f.name}: tipo não permitido (PNG, JPG, WEBP ou MP4).`);
+      if (!UPLOAD_TYPES.includes(await sniff(f))) throw new Error(`${f.name}: use JPG, PNG ou MP4.`);
     }
-    const options = !!isOptions && post.format !== "carrossel" && list.length > 1;
+    const many = options.length > 1;
     const n = (G.latestVersion(allVersions, post.id, "arte")?.number || 0) + 1;
-    const paths = [];
     // Sufixo único por envio: uma tentativa que falhou no meio nunca bloqueia a próxima
     const run = Date.now().toString(36);
-    for (const [i, f] of list.entries()) {
-      onProgress?.(`Enviando ${i + 1}/${list.length}…`);
-      const path = `${slug}/${post.id}/arte-v${n}/${String(i + 1).padStart(2, "0")}-${run}.${TYPES[f.type]}`;
-      const { error } = await sb.storage.from("artes").upload(path, f, { contentType: f.type, upsert: false });
-      if (error) {
-        if (paths.length) await sb.storage.from("artes").remove(paths).catch(() => {});
-        throw error;
-      }
-      paths.push(path);
+    const done = [];
+    const put = async (f, name) => {
+      onProgress?.(`Enviando ${done.length + 1}/${total}…`);
+      const type = await sniff(f);
+      const path = `${slug}/${post.id}/arte-v${n}/${name}-${run}.${TYPES[type]}`;
+      const { error } = await sb.storage.from("artes").upload(path, f, { contentType: type, upsert: false });
+      if (error) throw error;
+      done.push(path);
+      return path;
+    };
+    try {
+      const covers = [], rest = [];
+      for (const [i, f] of options.entries()) covers.push(await put(f, many ? `opcao-${optLetter(i).toLowerCase()}` : "01"));
+      for (const [i, f] of slides.entries()) rest.push(await put(f, String(i + 1 + Math.min(options.length, 1)).padStart(2, "0")));
+      const { data: email } = await sb.rpc("auth_email");
+      const row = { post_id: post.id, stage: "arte", number: n, asset_paths: many ? rest : [...covers, ...rest], sent, author_email: email };
+      if (many) row.cover_options = covers;
+      const { error } = await sb.from("versions").insert(row);
+      if (error) throw error;
+    } catch (e) {
+      // Sem versão registrada, os arquivos ficariam órfãos
+      if (done.length) await sb.storage.from("artes").remove(done).catch(() => {});
+      throw e;
     }
-    const { data: email } = await sb.rpc("auth_email");
-    const row = { post_id: post.id, stage: "arte", number: n, asset_paths: paths, sent, author_email: email };
-    if (options) row.is_options = true;
-    const { error } = await sb.from("versions").insert(row);
-    if (error) {
-      // Sem versão registrada, os arquivos ficariam órfãos e travariam o próximo envio ("já existe")
-      await sb.storage.from("artes").remove(paths).catch(() => {});
-      throw error;
-    }
-  }
-
-  // Admin escolhe uma das opções de arte: a versão fica só com aquele path.
-  // Remove as demais do Storage (ficaram órfãs, ninguém mais as usa).
-  async function chooseArteOption(sb, { version, keepPath }) {
-    const { error } = await sb.rpc("reduce_arte_options", { p_version: version.id, p_keep_path: keepPath });
-    if (error) throw error;
-    const drop = (version.asset_paths || []).filter((p) => p !== keepPath);
-    if (drop.length) await sb.storage.from("artes").remove(drop);
   }
 
   // Copy (texto da arte) e legenda sobem juntas numa versão e são aprovadas juntas
@@ -119,7 +122,6 @@ window.GWork = (() => {
   // ---------- Bloco de envio: texto, legenda e artes num botão só, sem recarregar ----------
   // Devolve as partes separadas para o Kanban distribuir em colunas; o painel empilha.
   // opts: { sb, post, slug, getVersions, showCopy, showArte, prefill, sent: bool | () => bool, sendLabel, onDone }
-  const MAX_ARTES = 10; // limite do Instagram por post
   function composer(opts) {
     const { sb, post } = opts;
     const stories = post.format === "stories";
@@ -139,54 +141,120 @@ window.GWork = (() => {
       stories ? el("p", { class: "msg" }, "Stories não tem legenda: todo texto vai dentro da arte.")
         : el("label", { class: "f" }, el("span", { class: "eyebrow row between" }, "Legenda", capCount), capTa)) : null;
 
-    // Artes: acumulam, com miniatura, ordem e remoção
-    let files = [];
-    const list = el("ol", { class: "cmp-thumbs", "aria-label": "Artes que serão enviadas, na ordem" });
-    const picker = el("input", { type: "file", multiple: true, accept: "image/png,image/jpeg,video/mp4", class: "sr-only", "aria-label": "Escolher artes" });
-    const drop = el("label", { class: "cmp-drop" }, picker,
-      el("b", {}, "Arraste as artes aqui"), el("span", {}, " ou clique para escolher · JPG, PNG ou MP4 · até 15 MB"));
-    async function add(incoming) {
-      for (const f of incoming) {
-        if (files.length >= MAX_ARTES) { say(`Máximo de ${MAX_ARTES} artes por post (limite do Instagram).`, "err"); break; }
-        if (f.size > MAX_FILE) { say(`${f.name}: passa de 15 MB.`, "err"); continue; }
-        const real = await sniff(f);
-        if (real === "image/webp") { say(`${f.name}: o Instagram não publica WEBP. Exporte em JPG ou PNG.`, "err"); continue; }
-        if (!real || !TYPES[real]) { say(`${f.name}: tipo não aceito (JPG, PNG ou MP4).`, "err"); continue; }
-        files.push({ file: f, type: real, url: URL.createObjectURL(f) });
-      }
-      paintThumbs();
+    // Artes: capa (ou arte única) num campo de opções; lâminas em outro, na ordem
+    const carousel = post.format === "carrossel";
+    const unit = carousel ? "lâmina" : "tela";
+    const plural = (n, a, b) => `${n} ${n === 1 ? a : b}`;
+    const total = el("p", { class: "cmp-total", role: "status", "aria-live": "polite" });
+    function field({ title, help, kind, max, first }) {
+      const id = `${post.id}-${kind}`;
+      const f = { files: [], err: el("p", { class: "msg err", id: `${id}-err`, role: "alert" }) };
+      const list = el("ol", { class: `cmp-thumbs is-${kind}`, "aria-label": title });
+      const picker = el("input", { type: "file", multiple: true, accept: "image/png,image/jpeg,video/mp4", class: "sr-only",
+        "aria-label": title, "aria-describedby": `${id}-help ${id}-err` });
+      const dropText = el("span", {});
+      const drop = el("label", { class: "cmp-drop" }, picker, dropText);
+      f.fail = (t) => { f.err.textContent = t; if (t) picker.focus({ preventScroll: true }); };
+      f.add = async (incoming) => {
+        f.fail("");
+        for (const file of incoming) {
+          if (f.files.length >= max) { f.fail(kind === "opcoes" ? `Cabem até ${carousel ? `${MAX_ARTES} artes` : `${max} opções`}.` : carousel ? `Cabem até ${max} lâminas além da capa (limite do Instagram).` : `Cabem até ${max} telas (limite do Instagram).`); break; }
+          if (file.size > MAX_FILE) { f.fail(`${file.name}: passa de 15 MB.`); continue; }
+          const real = await sniff(file);
+          if (!UPLOAD_TYPES.includes(real)) { f.fail(`${file.name}: use JPG, PNG ou MP4.`); continue; }
+          f.files.push({ file, type: real, url: URL.createObjectURL(file) });
+        }
+        paintAll();
+      };
+      const move = (i, to) => { if (to < 0 || to >= f.files.length) return; const [x] = f.files.splice(i, 1); f.files.splice(to, 0, x); paintAll(); };
+      // Arrastar: mouse na hora, toque depois de segurar (para não brigar com a rolagem)
+      const sortable = (li) => li.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || e.target.closest(".thumb-x")) return;
+        const touch = e.pointerType !== "mouse", x0 = e.clientX, y0 = e.clientY;
+        let ghost = null, timer = null;
+        const r0 = li.getBoundingClientRect();
+        const start = () => {
+          ghost = li.cloneNode(true); ghost.classList.add("thumb-ghost"); ghost.removeAttribute("tabindex");
+          Object.assign(ghost.style, { left: `${r0.left}px`, top: `${r0.top}px`, width: `${r0.width}px` });
+          document.body.append(ghost); li.classList.add("is-moving"); document.body.classList.add("is-sorting");
+        };
+        const stopScroll = (ev) => { if (ghost) ev.preventDefault(); };
+        const onMove = (ev) => {
+          const dist = Math.hypot(ev.clientX - x0, ev.clientY - y0);
+          if (!ghost) { if (touch) { if (dist > 8) end(); return; } if (dist < 5) return; start(); }
+          ghost.style.transform = `translate(${ev.clientX - x0}px, ${ev.clientY - y0}px)`;
+          const over = [...list.children].find((n) => { if (n === li) return false; const r = n.getBoundingClientRect(); return ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom; });
+          if (!over) return;
+          const r = over.getBoundingClientRect(), after = [...list.children].indexOf(over) > [...list.children].indexOf(li);
+          // Só troca ao passar da metade, para a thumb não ficar pulando
+          if (after ? ev.clientX > r.left + r.width / 2 : ev.clientX < r.left + r.width / 2) {
+            after ? over.after(li) : over.before(li);
+            [...list.children].forEach((n, k) => { n.querySelector(".tag-out").textContent = String(first + k); });
+          }
+        };
+        const end = (ev) => {
+          clearTimeout(timer);
+          removeEventListener("pointermove", onMove); removeEventListener("pointerup", end); removeEventListener("pointercancel", end); removeEventListener("touchmove", stopScroll);
+          if (!ghost) return;
+          ghost.remove(); document.body.classList.remove("is-sorting");
+          if (ev?.type !== "pointercancel") f.files = [...list.children].map((n) => n.item);
+          paintAll();
+        };
+        if (touch) timer = setTimeout(start, 250);
+        addEventListener("pointermove", onMove); addEventListener("pointerup", end); addEventListener("pointercancel", end); addEventListener("touchmove", stopScroll, { passive: false });
+      });
+      f.paint = () => {
+        list.replaceChildren(...f.files.map((x, i) => {
+          const tag = kind === "opcoes" ? optLetter(i) : String(first + i);
+          const media = x.type === "video/mp4" ? el("video", { src: x.url, muted: true, preload: "metadata" }) : el("img", { src: x.url, alt: "", draggable: "false" });
+          const seq = kind === "sequencia";
+          const name = `${seq ? (carousel ? "Lâmina" : "Tela") : "Opção"} ${tag}`;
+          const rm = el("button", { type: "button", class: "thumb-x", "aria-label": `Remover ${name.toLowerCase()}`, onclick: () => { URL.revokeObjectURL(x.url); f.files.splice(i, 1); paintAll(); } }, "×");
+          const li = el("li", { class: "cmp-thumb", tabindex: seq ? "0" : null, "aria-label": seq ? `${name}. Use as setas do teclado para mudar a ordem.` : name },
+            el("span", { class: "tag-out" }, tag), el("div", { class: "thumb-box" }, media, rm));
+          li.item = x;
+          if (seq) {
+            li.addEventListener("keydown", (e) => {
+              const to = e.key === "ArrowLeft" ? i - 1 : e.key === "ArrowRight" ? i + 1 : -1;
+              if (e.target !== li || to < 0 || to >= f.files.length) return;
+              e.preventDefault(); move(i, to); list.children[to].focus();
+            });
+            sortable(li);
+          }
+          return li;
+        }));
+        list.hidden = !f.files.length;
+        drop.classList.toggle("has", f.files.length > 0);
+        dropText.replaceChildren(el("b", {}, f.files.length ? (kind === "opcoes" ? "Adicionar outra opção" : `Adicionar mais ${unit}s`) : kind === "opcoes" ? (carousel ? "Arraste a capa aqui" : "Arraste a arte aqui") : `Arraste as ${unit}s aqui`),
+          f.files.length ? "" : " ou clique para escolher");
+      };
+      picker.addEventListener("change", () => { f.add([...picker.files]); picker.value = ""; });
+      drop.addEventListener("dragover", (e) => { if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); drop.classList.add("over"); } });
+      drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+      drop.addEventListener("drop", (e) => { if (!e.dataTransfer?.files?.length) return; e.preventDefault(); drop.classList.remove("over"); f.add([...e.dataTransfer.files]); });
+      f.hint = el("div", { class: "cmp-hint", hidden: true });
+      f.el = el("div", { class: "cmp-field" },
+        el("div", {}, el("b", { class: "cmp-ft" }, title), el("p", { class: "msg", id: `${id}-help` }, help)),
+        list, drop, f.hint, f.err);
+      return f;
     }
-    function move(i, to) { if (to < 0 || to >= files.length) return; const [x] = files.splice(i, 1); files.splice(to, 0, x); paintThumbs(); }
-    let dragFrom = null;
-    function paintThumbs() {
-      list.replaceChildren(...files.map((f, i) => {
-        const media = f.type === "video/mp4" ? el("video", { src: f.url, muted: true, preload: "metadata" }) : el("img", { src: f.url, alt: "" });
-        const li = el("li", { class: "cmp-thumb", draggable: "true" },
-          media, el("span", { class: "cmp-n" }, String(i + 1)),
-          el("div", { class: "cmp-ctl" },
-            el("button", { type: "button", "aria-label": `Mover ${i + 1} para trás`, disabled: i === 0, onclick: () => move(i, i - 1) }, "←"),
-            el("button", { type: "button", "aria-label": `Mover ${i + 1} para frente`, disabled: i === files.length - 1, onclick: () => move(i, i + 1) }, "→"),
-            el("button", { type: "button", "aria-label": `Remover ${f.file.name}`, onclick: () => { URL.revokeObjectURL(f.url); files.splice(i, 1); paintThumbs(); } }, "×")));
-        li.addEventListener("dragstart", (e) => { dragFrom = i; e.dataTransfer.effectAllowed = "move"; });
-        li.addEventListener("dragover", (e) => { if (dragFrom !== null) e.preventDefault(); });
-        li.addEventListener("drop", (e) => { e.preventDefault(); e.stopPropagation(); if (dragFrom !== null) move(dragFrom, i); dragFrom = null; });
-        return li;
-      }));
-      list.hidden = !files.length;
-      drop.classList.toggle("has", files.length > 0);
+    // No carrossel o campo da capa aceita até 10 para caber quem soltar tudo ali; o aviso separa e o envio barra acima de 5.
+    // Stories é uma sequência de telas: sem capa e sem opções
+    const cover = stories ? null : field({ kind: "opcoes", max: carousel ? MAX_ARTES : MAX_OPTIONS, title: carousel ? "Capa" : "Arte", help: "Tem mais de uma versão? Suba todas aqui." });
+    const slides = carousel ? field({ kind: "sequencia", max: MAX_ARTES - 1, first: 2, title: "Demais lâminas", help: "Da lâmina 2 em diante, sem a capa. Arraste para mudar a ordem." })
+      : stories ? field({ kind: "sequencia", max: MAX_ARTES, first: 1, title: "Telas", help: "Na ordem em que vão ao ar. Arraste para mudar a ordem." }) : null;
+    function paintAll() {
+      cover?.paint(); slides?.paint();
+      const c = cover?.files.length || 0, s = slides?.files.length || 0;
+      // Jogou o carrossel inteiro no campo da capa: oferece o conserto num clique
+      if (cover) cover.hint.hidden = !(carousel && c > 1 && !s);
+      if (cover && !cover.hint.hidden) cover.hint.replaceChildren(el("p", {}, `As ${c} imagens entraram como opções de capa. Se são o carrossel em sequência, separe:`),
+        el("button", { type: "button", class: "btn ghost", onclick: () => { slides.files.push(...cover.files.splice(1)); paintAll(); slides.el.querySelector("input").focus({ preventScroll: true }); } }, "Deixar só a 1ª como capa"));
+      total.textContent = carousel ? (c && s ? `${c > 1 ? `${c} opções de capa. ` : ""}O carrossel fica com ${s + 1} lâminas.` : "")
+        : c > 1 ? `${c} opções. Só uma vai para o cliente.` : "";
     }
-    picker.addEventListener("change", () => { add([...picker.files]); picker.value = ""; });
-    drop.addEventListener("dragover", (e) => { if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); drop.classList.add("over"); } });
-    drop.addEventListener("dragleave", () => drop.classList.remove("over"));
-    drop.addEventListener("drop", (e) => { if (!e.dataTransfer?.files?.length) return; e.preventDefault(); drop.classList.remove("over"); add([...e.dataTransfer.files]); });
-    paintThumbs();
-    // Post não-carrossel: dá para marcar que as imagens são opções da mesma arte (o Rapha escolhe uma),
-    // em vez do sistema tratar como lâminas de carrossel.
-    const optionsChk = post.format !== "carrossel"
-      ? el("input", { type: "checkbox", id: `opts-${post.id}` }) : null;
-    const optionsField = optionsChk ? el("label", { class: "cmp-options-chk", for: `opts-${post.id}` },
-      optionsChk, "São opções da mesma arte (não um carrossel) — você escolhe qual vai pro cliente") : null;
-    const arteEl = opts.showArte ? el("div", { class: "cmp-arte" }, drop, list, optionsField) : null;
+    paintAll();
+    const arteEl = opts.showArte ? el("div", { class: "cmp-arte" }, cover?.el, slides?.el, total) : null;
 
     // Envio único: manda só o que mudou
     const btn = el("button", { class: "btn ok", type: "button" }, opts.sendLabel || "Enviar");
@@ -194,7 +262,11 @@ window.GWork = (() => {
       const text = copyTa.value.trim(), cap = capTa.value.trim();
       const copyChanged = opts.showCopy && (text !== base.text.trim() || (!stories && cap !== base.cap.trim()));
       const sendCopy = copyChanged && (text || !stories);
-      const sendArte = opts.showArte && files.length > 0;
+      const nC = cover?.files.length || 0, nS = slides?.files.length || 0;
+      const sendArte = opts.showArte && (nC > 0 || nS > 0);
+      if (sendArte && carousel && !nC) return cover.fail("Falta a capa. Suba pelo menos uma.");
+      if (nC > MAX_OPTIONS) return cover.fail(`Cabem até ${MAX_OPTIONS} opções de capa. Remova ${nC - MAX_OPTIONS}.`);
+      if (sendArte && carousel && !nS) return slides.fail("Faltam as demais lâminas do carrossel.");
       if (!sendCopy && !sendArte) return say("Nada novo para enviar: escreva o texto ou adicione as artes.", "err");
       const sent = typeof opts.sent === "function" ? opts.sent() : !!opts.sent;
       btn.disabled = true;
@@ -206,12 +278,12 @@ window.GWork = (() => {
           done.push(stories ? "texto" : "texto e legenda");
         }
         if (sendArte) {
-          const isOptions = !!optionsChk?.checked;
-          await uploadArte(sb, { slug: opts.slug, post, allVersions: opts.getVersions(), files: files.map((f) => f.file), sent, isOptions,
+          const raw = (f) => (f?.files || []).map((x) => x.file);
+          await uploadArte(sb, { slug: opts.slug, post, allVersions: opts.getVersions(), options: raw(cover), slides: raw(slides), sent,
             onProgress: (t) => say(t.replace("Enviando", "Enviando arte")) });
-          done.push(isOptions && files.length > 1 ? `${files.length} opções de arte` : `${files.length} ${files.length === 1 ? "arte" : "artes"}`);
-          files.forEach((f) => URL.revokeObjectURL(f.url)); files = []; paintThumbs();
-          if (optionsChk) optionsChk.checked = false;
+          for (const f of [cover, slides]) if (f) f.files.splice(0).forEach((x) => URL.revokeObjectURL(x.url));
+          paintAll();
+          done.push(nC > 1 ? `${nC} opções de ${carousel ? "capa" : "arte"}${nS ? ` e ${plural(nS, "lâmina", "lâminas")}` : ""}` : carousel ? `carrossel de ${nS + 1} lâminas` : nS ? plural(nS, "tela", "telas") : "arte");
         }
         const msgOk = `Enviado ✓ ${done.join(" + ")}${sent ? " · já está com o cliente" : opts.draftNote ?? " · foi para aprovação do Rapha"}`;
         say(msgOk, "okk");
@@ -261,26 +333,37 @@ window.GWork = (() => {
         el("button", { class: "btn ghost", type: "button", onclick: () => { form.hidden = true; ask.hidden = false; } }, "Cancelar")));
       ask.addEventListener("click", () => { form.hidden = false; ask.hidden = true; note.focus(); });
 
-      // Arte subida como opções: mostra lado a lado, o Rapha escolhe uma antes de aprovar/enviar.
-      if (v.stage === "arte" && v.is_options && (v.asset_paths || []).length > 1) {
-        const choiceOut = el("p", { class: "msg" });
-        const pick = (path) => el("div", { class: "cmp-option" },
-          el("img", { src: opts.urls[path], alt: "" }),
-          el("button", { class: "btn ghost", type: "button", onclick: async (e) => {
-            e.target.disabled = true;
-            try {
-              await chooseArteOption(sb, { version: v, keepPath: path });
-              opts.onChange?.("Opção escolhida ✓ · pode aprovar internamente ou enviar ao cliente");
-            } catch (err) {
-              e.target.disabled = false;
-              choiceOut.className = "msg err"; choiceOut.textContent = err.message || String(err);
-            }
-          } }, "Usar esta"));
+      // Mais de uma versão de capa (ou de arte): o Rapha marca qual vai para o cliente. Troca livre até enviar.
+      if (v.stage === "arte" && (v.cover_options || []).length > 1) {
+        const carousel = post.format === "carrossel";
+        const L = optLetter;
+        const media = (path) => isVideo(path) ? el("video", { src: opts.urls[path], muted: true, preload: "metadata" }) : el("img", { src: opts.urls[path], alt: "" });
+        const zoom = (list, path, cls, label) => isVideo(path) ? el("video", { class: cls, src: opts.urls[path], controls: true, preload: "metadata" })
+          : el("button", { type: "button", class: cls, "aria-label": label, onclick: () => G.lightbox(list, list.indexOf(path), opts.urls) }, media(path));
+        const O = v.cover_options;
+        const sel = O.indexOf(v.cover_choice);
+        const choose = async (path) => {
+          const { error } = await sb.rpc("choose_cover", { p_version: v.id, p_path: path });
+          if (error) return say(error.message, "err");
+          await opts.onChange?.(`${carousel ? "Capa" : "Arte"} ${L(O.indexOf(path))} escolhida ✓`);
+          document.querySelector(".pick input:checked")?.focus({ preventScroll: true });
+        };
+        const grid = el("div", { class: "pick-grid" }, O.map((path, i) => el("div", { class: `pick${i === sel ? " on" : ""}` },
+          zoom(O, path, "pick-img", `Ampliar ${carousel ? "capa" : "arte"} ${L(i)}`),
+          el("label", { class: "pick-bar" }, el("input", { type: "radio", name: `capa-${v.id}`, checked: i === sel, onchange: () => choose(path) }),
+            el("b", {}, `${carousel ? "Capa" : "Arte"} ${L(i)}`)))));
+        const seq = [v.cover_choice, ...(v.asset_paths || []).slice(sel < 0 ? 0 : 1)];
+        const strip = carousel ? el("div", { class: "pick-seq" }, el("b", { class: "cmp-ft" }, "Como o cliente vai ver"),
+          el("ol", {}, seq.map((path, i) => el("li", {}, path
+            ? zoom(seq.filter(Boolean), path, "thumb-zoom", `Ampliar lâmina ${i + 1}`)
+            : el("span", { class: "pick-empty" }, "Capa"), el("span", { class: "tag-out" }, String(i + 1)))))) : null;
         return el("div", { class: "draft" },
-          el("div", { class: "msg" }, `${label} v${v.number} · ${(v.asset_paths || []).length} opções · por ${nameOf(opts.team, v.author_email)} · ${when(v.created_at)}`),
-          el("div", { class: "cmp-options-grid" }, (v.asset_paths || []).map(pick)),
-          choiceOut,
-          el("div", { class: "row" }, ask, form));
+          el("div", { class: "msg" }, `${label} v${v.number} · por ${nameOf(opts.team, v.author_email)} · ${when(v.created_at)}`),
+          el("fieldset", { class: "pick-set" }, el("legend", { class: "cmp-ft" }, carousel ? "Qual capa vai para o cliente?" : "Qual arte vai para o cliente?"), grid,
+            el("p", { class: "msg" }, sel < 0 ? "O cliente só recebe a versão que você marcar." : "Dá para trocar até enviar. As outras ficam guardadas aqui, o cliente não vê.")),
+          strip,
+          v.review_note ? el("div", { class: "content-box alert" }, el("span", { class: "eyebrow" }, "Ajuste pedido"), v.review_note)
+            : el("div", { class: "row" }, sel >= 0 && !v.internal_ok ? okBtn(v) : null, sel >= 0 && v.internal_ok ? el("span", { class: "chip ok-chip" }, "OK interno ✓") : null, ask, form));
       }
 
       return el("div", { class: "draft" },
@@ -307,7 +390,7 @@ window.GWork = (() => {
     const why = faltaAll.length ? `Para enviar falta: ${faltaAll.join(", ")}` : (canSend ? "" : "Nada novo para enviar");
     return el("div", { class: "review" },
       el("div", { class: "eyebrow" }, "Revisão interna"),
-      drafts.map(item),
+      [...drafts].sort((a, b) => ((b.cover_options || []).length > 1) - ((a.cover_options || []).length > 1)).map(item),
       el("div", { class: "cmp-actions" }, ...btns), why ? el("p", { class: "msg" }, why) : null, out);
   }
 
@@ -474,5 +557,5 @@ window.GWork = (() => {
     return box;
   }
 
-  return { refsView: G.refsView, refsEditor, signRefs, signed, preview, comments, uploadArte, uploadCopy, chooseArteOption, composer, reviewPanel, recallPanel, forceSendPanel, nameOf, when, schedulePanel, schedLabel };
+  return { refsView: G.refsView, refsEditor, signRefs, signed, preview, comments, uploadArte, uploadCopy, pathsOf, optLetter, isVideo, composer, reviewPanel, recallPanel, forceSendPanel, nameOf, when, schedulePanel, schedLabel };
 })();
