@@ -119,6 +119,16 @@ window.GWork = (() => {
     if (error) throw error;
   }
 
+  // Grupo de botões com uma escolha só. onPick muda na hora; quem salva é quem chama.
+  function seg(options, value, onPick, label) {
+    const box = el("div", { class: "seg", role: "group", "aria-label": label || null });
+    box.append(...options.map(([v, text]) => el("button", { type: "button", "aria-pressed": String(v === value), onclick: (e) => {
+      [...box.children].forEach((b) => b.setAttribute("aria-pressed", String(b === e.currentTarget)));
+      onPick(v);
+    } }, text)));
+    return box;
+  }
+
   // ---------- Bloco de envio: texto, legenda e artes num botão só, sem recarregar ----------
   // Devolve as partes separadas para o Kanban distribuir em colunas; o painel empilha.
   // opts: { sb, post, slug, getVersions, showCopy, showArte, prefill, sent: bool | () => bool, sendLabel, onDone }
@@ -300,16 +310,19 @@ window.GWork = (() => {
   }
 
   // ---------- Revisão interna (só admin): pedir ajuste em cada parte e enviar o post ao cliente ----------
-  // opts: { sb, post, all, urls, team, onChange(msgOk) }
+  // opts: { sb, post, all, urls, team, decisions, onChange(msgOk) }. Com post.story, revisa e envia as duas peças.
   function reviewPanel(opts) {
     const { sb, post, all } = opts;
     const out = el("p", { class: "msg", role: "status", "aria-live": "polite" });
     const say = (t, kind = "") => { out.className = `msg ${kind}`; out.textContent = t; };
-    const sentMax = (stage) => Math.max(0, ...all.filter((v) => v.post_id === post.id && v.stage === stage && v.sent).map((v) => v.number));
-    const newest = (stage) => all.filter((v) => v.post_id === post.id && v.stage === stage && !v.sent && v.number > sentMax(stage))
+    const story = post.story || null;
+    const sentMax = (p, stage) => Math.max(0, ...all.filter((v) => v.post_id === p.id && v.stage === stage && v.sent).map((v) => v.number));
+    const newest = (p, stage) => all.filter((v) => v.post_id === p.id && v.stage === stage && !v.sent && v.number > sentMax(p, stage))
       .sort((a, b) => b.number - a.number)[0] || null;
-    const drafts = [newest("copy"), newest("arte")].filter(Boolean);
-    const r = G.readiness(all, post);
+    // Peça já agendada ou publicada não entra no envio (o banco também ignora)
+    const pieces = [post, story].filter((p) => p && !G.isLocked(p));
+    const draftsOf = (p) => [newest(p, "copy"), newest(p, "arte")].filter(Boolean);
+    const drafts = pieces.flatMap(draftsOf);
     if (!drafts.length) return null;
 
     // OK interno sem mandar ao cliente: a copy libera a arte para o DA
@@ -320,7 +333,8 @@ window.GWork = (() => {
       opts.onChange?.(v.stage === "copy" ? "Copy aprovada internamente ✓ · liberada para a arte" : "Arte aprovada internamente ✓");
     } }, "Aprovar internamente");
     const item = (v) => {
-      const label = v.stage === "copy" ? (post.format === "stories" ? "Texto" : "Texto e legenda") : "Arte";
+      const own = story && v.post_id === story.id ? story : post;
+      const label = `${own === story ? "Stories · " : ""}${v.stage === "copy" ? (own.format === "stories" ? "Texto" : "Texto e legenda") : "Arte"}`;
       const note = el("textarea", { maxlength: "1500", rows: "3", placeholder: `O que ajustar ${v.stage === "copy" ? "no texto/legenda" : "na arte"}?` });
       const ask = el("button", { class: "btn ghost", type: "button" }, `Pedir ajuste ${v.stage === "copy" ? "na copy" : "na arte"}`);
       const form = el("div", { class: "stack-0", hidden: true }, note, el("div", { class: "row" },
@@ -375,19 +389,31 @@ window.GWork = (() => {
     };
 
     // O cliente aprova o post inteiro (arte + legenda): um envio só, sempre completo.
-    const P = r.parts;
-    const hasNew = (k) => drafts.some((v) => v.stage === k);
-    const faltaAll = [...new Set(["copy", "arte"].flatMap((x) => P[x].ajuste ? ["ajuste interno"] : P[x].falta))];
-    const canSend = !faltaAll.length && (P.copy.novo || P.arte.novo);
-    const send = el("button", { type: "button", class: canSend ? "btn ok" : "btn ghost", disabled: !canSend }, "Enviar post ao cliente");
+    // Com Stories no card vão as duas peças na mesma aprovação; a que já está em dia com o cliente fica como está.
+    const refused = (p) => {
+      const v = G.latestVersion(all.filter((x) => x.sent), p.id, "arte");
+      const dec = v && (opts.decisions || []).filter((x) => x.post_id === p.id && x.stage === "arte" && x.version_id === v.id).pop();
+      return dec?.status === "reprovado";
+    };
+    const faltaAll = pieces.flatMap((p) => {
+      const P = G.readiness(all, p).parts;
+      const miss = [...new Set(["copy", "arte"].flatMap((x) => P[x].ajuste ? ["resolver o ajuste interno"] : P[x].falta))];
+      if (!miss.length && story && !P.copy.novo && !P.arte.novo && refused(p)) miss.push("nova versão depois do ajuste");
+      return miss.map((t) => p === story ? `${t} (Stories)` : t);
+    });
+    const canSend = !faltaAll.length;
+    const both = pieces.length > 1 && pieces.every((p) => draftsOf(p).length);
+    const what = both ? "Feed e Stories enviados" : pieces.length === 1 && pieces[0] === story ? "Stories enviado" : "Post enviado";
+    const send = el("button", { type: "button", class: canSend ? "btn ok" : "btn ghost", disabled: !canSend },
+      both ? "Enviar feed e Stories ao cliente" : what === "Stories enviado" ? "Enviar Stories ao cliente" : "Enviar post ao cliente");
     send.addEventListener("click", async () => {
       send.disabled = true;
       const { error } = await sb.rpc("send_post", { p_post: post.id, p_parts: "post" });
       if (error) { send.disabled = false; return say(error.message, "err"); }
-      opts.onChange?.("Post enviado ao cliente ✓");
+      opts.onChange?.(`${what} ao cliente ✓`);
     });
     const btns = [send];
-    const why = faltaAll.length ? `Para enviar falta: ${faltaAll.join(", ")}` : (canSend ? "" : "Nada novo para enviar");
+    const why = faltaAll.length ? `Para enviar falta: ${faltaAll.join(", ")}` : both ? "As duas peças vão na mesma aprovação." : "";
     return el("div", { class: "review" },
       el("div", { class: "eyebrow" }, "Revisão interna"),
       [...drafts].sort((a, b) => ((b.cover_options || []).length > 1) - ((a.cover_options || []).length > 1)).map(item),
@@ -417,10 +443,13 @@ window.GWork = (() => {
     const out = el("p", { class: "msg", role: "status", "aria-live": "polite" });
     const note = el("textarea", { maxlength: "1500", rows: "2", placeholder: "Motivo (opcional). Com motivo, o card vai para Ajuste e o time vê o pedido." });
     const open = el("button", { class: "btn ok", type: "button" }, "Tirar da aprovação");
-    const form = el("div", { class: "stack-0", hidden: true }, note, el("div", { class: "row" },
+    let part = "tudo";
+    const partPick = post.story ? el("div", { class: "fld" }, el("span", { class: "lb" }, "O motivo é sobre qual peça?"),
+      seg([["tudo", "As duas"], ["feed", "Feed"], ["stories", "Stories"]], part, (v) => { part = v; })) : null;
+    const form = el("div", { class: "stack-0", hidden: true }, note, partPick, el("div", { class: "row" },
       el("button", { class: "btn ok", type: "button", onclick: async (e) => {
         e.target.disabled = true;
-        const { error } = await sb.rpc("recall_post", { p_post: post.id, p_note: note.value || null });
+        const { error } = await sb.rpc("recall_post", { p_post: post.id, p_note: note.value || null, ...(post.story ? { p_part: part } : {}) });
         e.target.disabled = false;
         if (error) { out.className = "msg err"; out.textContent = error.message; return; }
         onDone?.(note.value.trim() ? "Post voltou para a produção com ajuste ✓" : "Post tirado da aprovação ✓ · voltou para a revisão interna");
@@ -428,7 +457,7 @@ window.GWork = (() => {
       el("button", { class: "btn ghost", type: "button", onclick: () => { form.hidden = true; open.hidden = false; } }, "Cancelar")));
     open.addEventListener("click", () => { form.hidden = false; open.hidden = true; note.focus(); });
     return el("div", { class: "content-box kd-action" }, el("span", { class: "eyebrow" }, "Com o cliente"),
-      el("p", { class: "msg" }, "O cliente deixa de ver esta versão até você enviar de novo."), open, form, out);
+      el("p", { class: "msg" }, post.story ? "O cliente deixa de ver o feed e o Stories até você enviar de novo." : "O cliente deixa de ver esta versão até você enviar de novo."), open, form, out);
   }
 
   // ---------- Agendamento (regra validada no banco: só arte aprovada, só admin) ----------
@@ -438,9 +467,10 @@ window.GWork = (() => {
     if (p.publish_status === "publicado") return p.ig_media_id === "simulado" ? "Publicado (simulado)" : "Publicado ✓";
     if (p.publish_status === "publicando") return "Publicando…";
     if (p.publish_status === "erro") return "Erro ao publicar";
-    if (!p.scheduled_at) return "Agendado";
+    const word = p.publish_status === "manual" ? "Postar à mão" : "Agendado";
+    if (!p.scheduled_at) return word;
     const d = new Date(p.scheduled_at);
-    return `Agendado · ${pad(d.getDate())}/${pad(d.getMonth() + 1)} ${pad(d.getHours())}h${d.getMinutes() ? pad(d.getMinutes()) : ""}`;
+    return `${word} · ${pad(d.getDate())}/${pad(d.getMonth() + 1)} ${pad(d.getHours())}h${d.getMinutes() ? pad(d.getMinutes()) : ""}`;
   }
   function schedulePanel(sb, p, onDone) {
     const out = el("p", { class: "msg", role: "status" });
@@ -472,7 +502,8 @@ window.GWork = (() => {
       save.disabled = false;
       error ? fail(error) : onDone(true);
     });
-    const undo = p.scheduled ? el("button", { class: "btn ghost", type: "button" }, "Desagendar") : null;
+    // O horário do Stories do card acompanha o feed: quem desagenda é o feed
+    const undo = p.scheduled && !p.parent_id ? el("button", { class: "btn ghost", type: "button" }, "Desagendar") : null;
     undo?.addEventListener("click", async () => {
       const { error } = await sb.rpc("schedule_post", { p_post: p.id, p_at: null });
       error ? fail(error) : onDone(false);
@@ -557,5 +588,5 @@ window.GWork = (() => {
     return box;
   }
 
-  return { refsView: G.refsView, refsEditor, signRefs, signed, preview, comments, uploadArte, uploadCopy, pathsOf, optLetter, isVideo, composer, reviewPanel, recallPanel, forceSendPanel, nameOf, when, schedulePanel, schedLabel };
+  return { seg, refsView: G.refsView, refsEditor, signRefs, signed, preview, comments, uploadArte, uploadCopy, pathsOf, optLetter, isVideo, composer, reviewPanel, recallPanel, forceSendPanel, nameOf, when, schedulePanel, schedLabel };
 })();

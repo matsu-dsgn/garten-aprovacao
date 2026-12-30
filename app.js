@@ -45,14 +45,15 @@
     set(k, v) { try { localStorage.setItem(k, v); } catch { /* sem storage */ } },
   };
 
-  async function api(method, body) {
-    const res = await fetch(`${cfg.functionUrl}?m=${encodeURIComponent(slug)}`, {
+  async function api(method, body, view) {
+    const res = await fetch(`${cfg.functionUrl}?m=${encodeURIComponent(slug)}${view ? `&v=${view}` : ""}`, {
       method,
       headers: { "x-month-token": token, ...(body ? { "content-type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
     const json = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(json.error || "Erro de conexão");
+    if (json.posts) json.posts = G.nest(json.posts); // o Stories do card fica dentro do feed (post.story)
     return json;
   }
 
@@ -104,6 +105,8 @@
   function waiting() {
     const out = [];
     for (const p of data.posts) {
+      // Feed resolvido, mas o Stories do card ainda espera resposta
+      if (p.story && !G.isLocked(p.story) && ["pendente", "contestado"].includes(G.stageState(data, p.story, "arte").status)) { out.push({ post: p, stage: "arte" }); continue; }
       if (p.scheduled) continue;
       const stage = ["arte", "pauta"].find((k) => G.stageState(data, p, k).status !== "aguardando");
       if (!stage) continue;
@@ -257,7 +260,7 @@
       class: "cal-post", type: "button", "data-ed": p.editoria || "",
       onclick: () => goTo(p.id),
     }, el("b", {}, el("i", { class: `dot ${s}` }), isOpp(p) ? el("em", { class: "opp-mark", title: "Oportunidade" }, "⚡") : null, p.title),
-      el("span", {}, [G.FORMATS[p.format], edName(p.editoria)].filter(Boolean).join(" · ")));
+      el("span", {}, [G.formatLabel(p), edName(p.editoria)].filter(Boolean).join(" · ")));
   }
 
   function calendar() {
@@ -307,32 +310,158 @@
     if (stage === "copy") return el("div", { class: "stack-0" },
       el("div", { class: "content-box" }, el("span", { class: "eyebrow" }, `Texto da arte · versão ${st.version.number}`), st.version.copy_text || ""),
       st.version.caption_text ? el("div", { class: "content-box" }, el("span", { class: "eyebrow" }, "Legenda do post"), st.version.caption_text) : null);
-    // Lâminas só existem em carrossel. Se chegar mais de 1 imagem fora disso (não deveria: "opções" nunca são
-    // enviadas ao cliente sem o Rapha reduzir a 1 antes), mostra só a primeira em vez de virar um carrossel sem querer.
-    const allPaths = st.version.asset_paths || [];
-    const paths = post.format === "carrossel" ? allPaths : allPaths.slice(0, 1);
+    const paths = pathsFor(post, st.version);
     // A copy mais recente aparece junto da arte, para o cliente avaliar a peça completa
     const cp = G.latestVersion(data.versions, post.id, "copy");
     return el("div", { class: "stack-0" },
       cp?.caption_text ? el("div", { class: "content-box" }, el("span", { class: "eyebrow" }, "Legenda do post"), cp.caption_text) : null,
       el("div", { class: "eyebrow" }, isOpp(post) ? `Post pronto · versão ${st.version.number}` : `Post · versão ${st.version.number}`),
-      paths.length > 1 ? el("div", { class: "slides-hint" }, `${paths.length} lâminas · arraste para o lado · toque para ampliar`) : el("div", { class: "slides-hint" }, "Toque para ampliar"),
+      paths.length > 1 ? el("div", { class: "slides-hint" }, `${paths.length} ${post.format === "stories" ? "telas" : "lâminas"} · arraste para o lado · toque para ampliar`) : el("div", { class: "slides-hint" }, "Toque para ampliar"),
       el("div", { class: `slides${paths.length > 1 ? " multi" : ""}` }, paths.map((p, i) => {
         const url = data.urls[p];
         const media = /\.mp4$/i.test(p)
           ? el("video", { src: url, controls: true, preload: "metadata" })
           : el("img", { src: url, alt: `Lâmina ${i + 1}`, loading: "lazy", onclick: () => lightbox(paths, i) });
         return el("div", { class: "slide" }, media,
-          post.format === "carrossel" && paths.length > 1
+          paths.length > 1
             ? el("textarea", { "data-slide": String(i), placeholder: `Obs. da lâmina ${i + 1}`, maxlength: "500" }) : null);
-      })));
+      })), storyPeek(post));
+  }
+  // Carrossel tem lâminas e Stories tem telas. Fora disso é uma arte só: se chegar mais de uma, vale a primeira.
+  const pathsFor = (post, v) => ["carrossel", "stories"].includes(post.format) ? (v.asset_paths || []) : (v.asset_paths || []).slice(0, 1);
+
+  // ---------- Stories do mesmo card ----------
+  const storyArte = (post) => post.story ? G.stageState(data, post.story, "arte") : null;
+  const atText = (iso) => { const t = new Date(iso); return `${G.dayLong(t)}, às ${G.hm(t)}`; };
+  const OFFSET = { 0: "Sai junto com o feed", 60: "Sai 1h depois do feed", 120: "Sai 2h depois do feed" };
+  const storyWhen = (s) => s.scheduled_at ? `Sai em ${atText(s.scheduled_at)}` : OFFSET[s.story_offset] || "Sai depois do feed";
+
+  // Prévia do Stories junto da arte do feed
+  function storyPeek(post) {
+    const v = storyArte(post)?.version;
+    if (!v) return null;
+    const s = post.story, paths = v.asset_paths || [], first = paths[0];
+    const thumb = /\.mp4$/i.test(first) ? el("video", { src: data.urls[first], controls: true, playsinline: true, preload: "metadata" })
+      : el("button", { type: "button", class: "thumb-zoom", "aria-label": "Ampliar o Stories", onclick: () => lightbox(paths, 0) },
+        el("img", { src: data.urls[first], alt: "Tela do Stories" }), paths.length > 1 ? el("span", { class: "vai-n" }, `${paths.length} telas`) : null);
+    const st = G.stageState(data, s, "arte").status;
+    return el("section", { class: "vai" }, thumb, el("div", {},
+      s.interactive ? el("span", { class: "kpill c-mao" }, s.publish_status === "publicado" ? "Postado" : "Vocês postam") : null,
+      el("h4", {}, "Vai também no Stories"),
+      el("p", {}, s.publish_status === "publicado" ? "Já está no ar." : `${storyWhen(s)}${s.interactive ? `, com ${({ enquete: "enquete", link: "link", pergunta: "caixa de perguntas" })[s.sticker_kind] || "interação"}` : ""}.`),
+      st === "reprovado" ? el("p", {}, "Vocês pediram ajuste nesta peça.") : null));
+  }
+
+  // Stories com interação, já aprovado: o cliente baixa as telas e posta pelo celular
+  const manualStory = (post) => {
+    const s = post.format === "stories" ? post : post.story;
+    return s?.interactive && G.stageState(data, s, "arte").status === "aprovado" ? s : null;
+  };
+  function handoff(post) {
+    const s = manualStory(post);
+    if (!s) return null;
+    const paths = G.stageState(data, s, "arte").version.asset_paths || [];
+    const n = paths.length, telas = n > 1 ? `as ${n} telas` : "a tela";
+    const msg = el("p", { class: "msg", role: "status" });
+    const say = (t, bad) => { msg.className = `msg${bad ? " err" : ""}`; msg.textContent = t; };
+    const mark = (done, label, cls) => el("button", { class: `btn ${cls}`, type: "button", onclick: async (e) => {
+      const b = e.currentTarget; b.disabled = true; say("Salvando…");
+      try { data = { ...data, ...(await api("POST", { post_id: s.id, done }, "stories")) }; refresh(post.id); }
+      catch (err) { b.disabled = false; say(err.message, true); }
+    } }, label);
+    if (s.publish_status === "publicado") return el("div", { class: "mao" }, el("div", { class: "res" }, el("b", {}, "Stories postado"), "Obrigado por avisar."), mark(false, "Desfazer", "ghost"), msg);
+
+    // As telas são buscadas uma vez. No celular abre o menu de compartilhar, que tem "Salvar imagem" (vai para as fotos).
+    let files = null;
+    const dl = el("button", { class: "btn dark", type: "button" }, `Baixar ${telas} do Stories`);
+    const label = dl.textContent;
+    const share = matchMedia("(pointer: coarse)").matches;
+    dl.addEventListener("click", async () => {
+      dl.disabled = true; say("");
+      try {
+        if (!files) {
+          dl.textContent = "Preparando…";
+          files = await Promise.all(paths.map(async (path, i) => {
+            const r = await fetch(data.urls[path]);
+            if (!r.ok) throw new Error("O link da imagem expirou. Recarregue a página.");
+            const b = await r.blob();
+            return new File([b], `stories-${String(i + 1).padStart(2, "0")}.${path.split(".").pop()}`, { type: b.type });
+          }));
+        }
+        if (share && navigator.canShare?.({ files })) {
+          try { await navigator.share({ files }); }
+          catch (e) {
+            // O iPhone só abre o menu logo depois do toque: com as telas prontas, o segundo toque resolve
+            if (e.name === "NotAllowedError") { dl.textContent = "Pronto. Toque para salvar"; dl.disabled = false; return; }
+            if (e.name !== "AbortError") throw e;
+          }
+        } else {
+          for (const f of files) {
+            const a = el("a", { href: URL.createObjectURL(f), download: f.name });
+            document.body.append(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+            await new Promise((r) => setTimeout(r, 300)); // o navegador ignora downloads colados um no outro
+          }
+        }
+      } catch (e) { say(e.message || "Não foi possível baixar.", true); }
+      dl.textContent = label; dl.disabled = false;
+    });
+    const cal = s.scheduled_at && new Date(s.scheduled_at) > new Date() ? el("button", { class: "btn ghost", type: "button", onclick: () => reminder(s, telas) }, "Pôr lembrete no calendário") : null;
+
+    const kind = s.sticker_kind;
+    const link = post !== s && /^https:\/\/(www\.)?instagram\.com\//.test(post.ig_permalink || "") ? post.ig_permalink : null;
+    const copyBtn = el("button", { class: "btn ghost", type: "button" }, "Copiar");
+    copyBtn.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(link); copyBtn.textContent = "Copiado ✓"; setTimeout(() => { copyBtn.textContent = "Copiar"; }, 1800); }
+      catch { say(link); }
+    });
+    const what = ({ enquete: "a enquete", link: "a figurinha de link", pergunta: "a caixa de perguntas" })[kind] || "a figurinha";
+    const wantLink = kind === "link" && !s.sticker_detail && post !== s;
+    // "Já postei" só perto da hora (2h antes): marcado cedo demais por engano, ninguém seria avisado depois
+    const waiting = s.scheduled && s.publish_status === "manual" && new Date(s.scheduled_at) - Date.now() < 2 * 3600000;
+    return el("div", { class: "mao" },
+      el("h4", {}, waiting && new Date(s.scheduled_at) <= new Date() ? "Hora de postar o Stories" : "O Stories é com vocês"),
+      s.scheduled_at ? el("p", {}, `Marcado para ${atText(s.scheduled_at)}.`) : el("p", {}, "A Garten ainda vai confirmar o horário."),
+      el("ol", { class: "steps" },
+        el("li", {}, el("b", {}, `Baixe ${telas}`), dl),
+        el("li", {}, el("b", {}, `Poste no Instagram com ${what}`),
+          s.sticker_detail ? el("p", { class: "sv-pre" }, s.sticker_detail) : null,
+          wantLink && link ? el("div", { class: "copyline" }, el("span", {}, "Link do post do feed"), copyBtn) : null,
+          wantLink && !link ? el("p", {}, "O link do post do feed aparece aqui quando ele for publicado.") : null),
+        waiting ? el("li", {}, el("b", {}, "Volte aqui e confirme"), mark(true, "Já postei", "ok")) : null),
+      cal, msg);
+  }
+
+  // Lembrete no calendário do celular (.ics), com alarme na hora
+  function reminder(s, telas) {
+    const z = (d) => d.toISOString().replace(/[-:]|\.\d{3}/g, "");
+    const esc = (t) => String(t).replace(/([\\;,])/g, "\\$1").replace(/\r?\n/g, "\\n");
+    const at = new Date(s.scheduled_at);
+    const page = `${location.origin}${location.pathname}?m=${encodeURIComponent(slug)}&p=${s.parent_id || s.id}#k=${encodeURIComponent(token)}`;
+    const ics = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Garten//Stories//PT", "BEGIN:VEVENT",
+      `UID:stories-${s.id}@garten`, `DTSTAMP:${z(new Date())}`, `DTSTART:${z(at)}`, `DTEND:${z(new Date(at.getTime() + 15 * 60000))}`,
+      `SUMMARY:${esc(`Postar Stories: ${s.title}`)}`, `DESCRIPTION:${esc(`Baixe ${telas} e veja o que colocar na figurinha: ${page}`)}`, `URL:${page}`,
+      "BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:PT0S", `DESCRIPTION:${esc(`Postar Stories: ${s.title}`)}`, "END:VALARM", "END:VEVENT", "END:VCALENDAR"].join("\r\n");
+    const url = URL.createObjectURL(new Blob([ics], { type: "text/calendar;charset=utf-8" }));
+    const a = el("a", { href: url, download: "postar-stories.ics" });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
   }
 
   const lightbox = (paths, start) => G.lightbox(paths, start, data.urls);
 
   function decideForm(post, stage, st) {
     if (stage !== "pauta" && !st.version) return null;
-    if (post.scheduled) return el("p", { class: "msg" }, "Post agendado. Mudanças agora viram pedido de alteração com a agência.");
+    // Post casado: cada peça tem a sua resposta. "ambos" enquanto as duas esperam; depois, só a que falta.
+    const sSt = stage === "arte" && storyArte(post)?.version ? storyArte(post) : null;
+    const awaits = (p, x) => !G.isLocked(p) && (!x.last || ["contestado", "pendente"].includes(x.last.status));
+    const openFeed = awaits(post, st), openStory = !!sSt && awaits(post.story, sSt);
+    if (G.isLocked(post) && (!sSt || G.isLocked(post.story))) return el("div", { class: "stack-0" },
+      sSt && post.scheduled_at && !G.isOut(post) ? el("div", { class: "res" }, el("b", {}, "Tudo aprovado"),
+        `O feed sai sozinho em ${atText(post.scheduled_at)}.`, post.story.scheduled_at && !G.isOut(post.story)
+          ? ` O Stories ${post.story.interactive ? "é com vocês" : "sai sozinho"} em ${atText(post.story.scheduled_at)}.` : null) : null,
+      handoff(post),
+      G.isOut(post) ? null : el("p", { class: "msg" }, "Post agendado. Mudanças agora viram pedido de alteração com a agência."));
     if (stage === "pauta" && G.pauteLocked(data, post)) return el("p", { class: "msg" }, "A arte já subiu, então a pauta está travada.");
 
     let actor = store.get("garten-approver") || "";
@@ -345,12 +474,22 @@
     }, a.name));
     const note = el("textarea", { placeholder: "Observação ou motivo do ajuste", maxlength: "1500" });
     const msg = el("p", { class: "msg", role: "status" });
-    const ok = el("button", { class: "btn ok", type: "button" }, "Aprovar");
+    // Feed ainda sem versão nova depois de um ajuste: quem responde é só a peça aberta
+    let part = !sSt ? "feed" : openFeed && openStory ? "ambos" : openStory ? "stories" : openFeed ? "feed" : G.isLocked(post) ? "stories" : G.isLocked(post.story) ? "feed" : "ambos";
+    const both = part === "ambos";
+    let adjPart = both ? null : part;
+    const pick = both ? el("div", { class: "fld piece-pick", hidden: true }, el("span", { class: "lb" }, "O ajuste é em qual peça?"),
+      el("div", { class: "seg", role: "group", "aria-label": "Peça com ajuste" }, [["feed", "Feed"], ["stories", "Stories"], ["ambos", "As duas"]].map(([v, t]) =>
+        el("button", { type: "button", "aria-pressed": "false", onclick: (e) => {
+          adjPart = v; [...e.currentTarget.parentNode.children].forEach((b) => b.setAttribute("aria-pressed", String(b === e.currentTarget)));
+        } }, t)))) : null;
+    const ok = el("button", { class: "btn ok", type: "button" }, both ? "Aprovar os dois" : sSt ? (part === "stories" ? "Aprovar o Stories" : "Aprovar o feed") : "Aprovar");
     const bad = el("button", { class: "btn bad", type: "button" }, "Pedir ajuste");
 
     async function send(status) {
       msg.className = "msg";
       if (!actor) { msg.className = "msg err"; msg.textContent = "Quem está respondendo?"; return; }
+      if (status === "reprovado" && !adjPart) { msg.className = "msg err"; msg.textContent = "Escolha em qual peça é o ajuste."; return; }
       if (status === "reprovado" && note.value.trim().length < 3) { msg.className = "msg err"; msg.textContent = "Conte o que precisa ajustar."; note.focus(); return; }
       const slide_notes = {};
       form.closest(".card-side, .sv")?.querySelectorAll("textarea[data-slide]").forEach((t) => {
@@ -358,7 +497,7 @@
       });
       ok.disabled = bad.disabled = true; msg.textContent = "Salvando…";
       try {
-        data = { ...data, ...(await api("POST", { post_id: post.id, stage, status, actor, note: note.value, slide_notes })) };
+        data = { ...data, ...(await api("POST", { post_id: post.id, stage, status, actor, note: note.value, slide_notes, part: status === "reprovado" ? adjPart : part })) };
         // Retorno do clique: o botão confirma antes do card trocar de estado
         const btn = status === "aprovado" ? ok : bad;
         btn.classList.add("done"); btn.textContent = status === "aprovado" ? "Aprovado ✓" : "Ajuste enviado ✓";
@@ -373,6 +512,7 @@
     }
     ok.addEventListener("click", () => send("aprovado"));
     bad.addEventListener("click", () => {
+      if (pick?.hidden && !solo) { pick.hidden = false; msg.className = "msg"; msg.textContent = "Escolha a peça, conte o que mudar e toque de novo em Pedir ajuste."; return; }
       // No link de um post o campo de observação só aparece quando pedem ajuste
       if (solo && !form.classList.contains("is-adjusting")) { setAdjusting(true); note.focus({ preventScroll: true }); return; }
       send("reprovado");
@@ -381,29 +521,37 @@
     function setAdjusting(on) {
       form.classList.toggle("is-adjusting", on);
       form.closest(".sv")?.classList.toggle("is-adjusting", on);
+      if (pick) pick.hidden = !on;
       bad.textContent = on ? "Enviar ajuste" : "Pedir ajuste";
       msg.className = "msg"; msg.textContent = "";
     }
     const form = el("div", { class: "decide" },
       el("div", { class: "eyebrow" }, "Resposta da Garten"),
-      el("div", { class: "who", role: "group", "aria-label": "Quem está respondendo" }, whoBtns), note, el("div", { class: "decide-row" }, ok, back, bad), msg);
-    const last = st.last;
-    if (!last || last.status === "contestado" || last.status === "pendente") return form;
+      el("div", { class: "who", role: "group", "aria-label": "Quem está respondendo" }, whoBtns), pick, note, el("div", { class: "decide-row" }, ok, back, bad), msg);
+    const last = openFeed || !openStory ? st.last : null;
+    // Só o Stories espera resposta: diz o que já foi resolvido no feed
+    if (openStory && !openFeed) return el("div", { class: "stack-0" },
+      el("p", { class: "msg" }, st.last?.status === "reprovado" ? "O feed está em ajuste. Falta a resposta do Stories." : "O feed já está aprovado. Falta a resposta do Stories."), form);
+    if (openFeed && sSt && !openStory && sSt.last) form.prepend(el("p", { class: "msg" }, sSt.last.status === "reprovado" ? "O Stories está em ajuste. Falta a resposta do feed." : "O Stories já está aprovado. Falta a resposta do feed."));
+    if (!last || openFeed || last.status === "contestado" || last.status === "pendente") return form;
 
     // Já decidido: mostra a decisão e esconde o formulário até pedirem para mudar
     const who = G.actorName(data, last.actor);
     const date = new Date(last.created_at).toLocaleDateString("pt-BR", { day: "numeric", month: "short" });
     const notes = Object.entries(last.slide_notes || {});
     const change = el("button", { class: "btn ghost", type: "button" }, "Mudar resposta");
-    const summary = el("div", { class: `decided ${last.status}` },
+    const sLast = sSt?.last;
+    const summary = el("div", { class: `decided ${sLast?.status === "reprovado" ? "reprovado" : last.status}` },
       last.status === "aprovado"
-        ? el("b", {}, `Aprovado por ${who} · ${date}`)
-        : el("b", {}, `${who} pediu ajuste · ${date}`),
+        ? el("b", {}, `${sSt ? "Feed aprovado" : "Aprovado"} por ${who} · ${date}`)
+        : el("b", {}, `${who} pediu ajuste${sSt ? " no feed" : ""} · ${date}`),
       last.status === "reprovado" && last.note ? el("p", {}, last.note) : null,
       last.status === "reprovado" && notes.length ? el("ul", {}, notes.map(([k, v]) => el("li", {}, `Lâmina ${Number(k) + 1}: ${v}`))) : null,
-      last.status === "reprovado" ? el("p", { class: "msg" }, "A Garten está preparando a nova versão. Ela aparece aqui para vocês aprovarem.") : null,
+      sLast ? el("b", {}, sLast.status === "aprovado" ? `Stories aprovado por ${G.actorName(data, sLast.actor)}` : `${G.actorName(data, sLast.actor)} pediu ajuste no Stories`) : null,
+      sLast?.status === "reprovado" && sLast.note && sLast.note !== last.note ? el("p", {}, sLast.note) : null,
+      last.status === "reprovado" || sLast?.status === "reprovado" ? el("p", { class: "msg" }, "A Garten está preparando a nova versão. Ela aparece aqui para vocês aprovarem.") : null,
       change);
-    const wrap = el("div", {}, summary);
+    const wrap = el("div", { class: "stack-0" }, summary, handoff(post));
     change.addEventListener("click", () => {
       wrap.closest(".card-side")?.classList.remove("is-decided");
       wrap.replaceChildren(form);
@@ -432,7 +580,8 @@
       onclick: () => { openTab[post.id] = s.key; refresh(post.id); },
     }, s.key === "arte" ? "Post" : s.label, el("span", { class: `pill ${states[s.key].status}` }, LABEL[states[s.key].status])));
 
-    const decided = st.last && ["aprovado", "reprovado"].includes(st.last.status) && !post.scheduled;
+    const sw = current === "arte" && ["pendente", "contestado"].includes(storyArte(post)?.status);
+    const decided = st.last && ["aprovado", "reprovado"].includes(st.last.status) && !post.scheduled && !sw;
     const side = el("div", { class: `card-side${decided ? " is-decided" : ""}` },
       el("div", { class: "stages", role: "tablist" }, tabs),
       el("div", { class: "stage-body" },
@@ -442,12 +591,14 @@
         adminSb ? G.statusSelect(adminSb, data, post, async () => {
           data = { ...data, ...(await api("GET")) }; refresh(post.id);
         }) : null,
-        G.historyList(data, st.decisions)));
+        G.historyList(data, st.decisions), current === "arte" && post.story ? G.historyList(data, storyArte(post).decisions, "Stories") : null));
 
     const checklist = post.checklist || [];
     // Regra: aprovado, agendado ou publicado começa fechado; o resto (sua vez, ajuste, discussão, em produção) aberto
     const cs = G.calStatus(data, post);
-    const open = post.id in openCards ? openCards[post.id] : !["aprovado", "agendado", "publicado"].includes(cs);
+    // Stories que o cliente ainda vai postar também fica aberto: é onde ele baixa as telas
+    const toPost = manualStory(post);
+    const open = post.id in openCards ? openCards[post.id] : !["aprovado", "agendado", "publicado"].includes(cs) || (!!toPost && toPost.publish_status !== "publicado");
     const pill = statusPill(post);
     const toggle = el("button", { class: "card-toggle", type: "button", "aria-expanded": String(open), "aria-controls": `post-${post.id}`,
       onclick: () => toggleCard(post.id, !open) },
@@ -461,7 +612,7 @@
           el("div", { class: "card-title" }, el("h3", {}, post.title), toggle),
           el("div", { class: "meta" },
             el("span", { class: "mono" }, longDate[0].toUpperCase() + longDate.slice(1)),
-            el("span", { class: "chip" }, G.FORMATS[post.format] || post.format),
+            el("span", { class: "chip" }, G.formatLabel(post)),
             post.editoria ? el("span", { class: "chip ed" }, edName(post.editoria)) : null,
             post.theme ? el("span", {}, post.theme) : null,
             post.publish_status === "publicado" ? el("span", { class: "chip pub" }, "Publicado")
@@ -559,8 +710,7 @@
   const soloSeen = new Set(); // lâminas já vistas nesta visita
 
   function soloMedia(post, version, answering) {
-    const all = version.asset_paths || [];
-    const paths = post.format === "carrossel" ? all : all.slice(0, 1);
+    const paths = pathsFor(post, version);
     const many = paths.length > 1;
     const track = el("div", { class: "sv-track", tabindex: many ? "0" : null, role: "group", "aria-label": many ? `Lâminas do carrossel, ${paths.length} no total` : "Arte do post" },
       paths.map((p, i) => el("div", { class: "sv-slide" }, /\.mp4$/i.test(p)
@@ -615,7 +765,8 @@
     const caption = G.latestVersion(data.versions, post.id, "copy")?.caption_text;
     const day = G.fmtDate(post.post_date).toLocaleDateString("pt-BR", { day: "numeric", month: "long" });
     const when = post.publish_status === "publicado" ? `publicado em ${day}` : post.scheduled ? `agendado para ${day}` : `sai em ${day}`;
-    const answering = !post.scheduled && !["aprovado", "reprovado"].includes(st.last?.status);
+    const storyOpen = stage === "arte" && post.story && !G.isLocked(post.story) && ["pendente", "contestado"].includes(storyArte(post).status);
+    const answering = storyOpen || (!post.scheduled && !["aprovado", "reprovado"].includes(st.last?.status));
     const m = stage === "arte" && st.version ? soloMedia(post, st.version, !post.scheduled) : null;
 
     const checklist = post.checklist || [];
@@ -629,7 +780,7 @@
     const head = el("div", { class: "sv-head" },
       el("span", { class: "sv-avatar" }, el("img", { src: "assets/simbolo-solido.svg", alt: "" })),
       el("div", {}, el("b", {}, "garten"),
-        el("span", {}, [G.FORMATS[post.format] || post.format, when, st.version?.number > 1 ? `versão ${st.version.number}` : null].filter(Boolean).join(" · "))),
+        el("span", {}, [G.formatLabel(post), when, st.version?.number > 1 ? `versão ${st.version.number}` : null].filter(Boolean).join(" · "))),
       statusPill(post));
     const decision = decideForm(post, stage, st);
     const form = decision?.matches(".decide") ? decision : decision?.querySelector(".decide");
@@ -639,11 +790,12 @@
     const body = el("div", { class: "sv-body" },
       deadlineChip(post),
       m && caption ? el("div", { class: "sv-pre sv-caption" }, caption) : null,
+      m ? storyPeek(post) : null,
       m && brief.length ? el("details", { class: "sv-brief" }, el("summary", {}, "Ver briefing"), el("div", {}, el("p", { class: "sv-title" }, post.title), brief)) : null,
       !m && stage === "arte" ? el("p", {}, "Estamos finalizando este post. Ele aparece aqui pronto para aprovação.") : null,
       !m && stage === "pauta" ? el("p", {}, st.status === "aprovado" ? "Pauta aprovada. O post com a legenda aparece aqui quando estiver pronto." : "Aprovem o tema e o direcional. Depois vem o post pronto, com a legenda.") : null,
       st.last?.status === "contestado" ? el("p", { class: "msg" }, "A agência contestou o ajuste. Veja o argumento no histórico e decida de novo.") : null,
-      G.historyList(data, st.decisions),
+      G.historyList(data, st.decisions), stage === "arte" && post.story ? G.historyList(data, storyArte(post).decisions, "Stories") : null,
       adminSb ? G.statusSelect(adminSb, data, post, async () => {
         data = { ...data, ...(await api("GET")) }; refresh(post.id);
       }) : null);

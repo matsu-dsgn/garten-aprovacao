@@ -42,7 +42,44 @@ window.G = (() => {
     return data.versions.some((v) => v.post_id === post.id && v.stage === "arte");
   }
 
+  // ---------- Post casado: o Stories vive dentro do card do feed ----------
+  // Tira os Stories de dentro da lista e pendura cada um no seu feed (post.story).
+  function nest(posts) {
+    const kids = new Map((posts || []).filter((p) => p.parent_id).map((p) => [p.parent_id, p]));
+    const top = (posts || []).filter((p) => !p.parent_id);
+    for (const p of top) p.story = kids.get(p.id) || null;
+    return top;
+  }
+  const formatLabel = (p) => (FORMATS[p.format] || p.format) + (p.story ? " + Stories" : "");
+  const isOut = (p) => p.publish_status === "publicado" || p.publish_status === "publicando";
+  const isLocked = (p) => !!p.scheduled || isOut(p);
+  // Quando o Stories sai: o agendamento real ou, antes dele, a conta a partir do feed. null = ainda não dá para saber.
+  function storyTime(feed, feedTime) {
+    const s = feed.story;
+    if (s.scheduled_at) return new Date(s.scheduled_at);
+    if (s.story_at) return new Date(s.story_at);
+    const t = String(feed.planned_time || feedTime || "").slice(0, 5);
+    if (!feed.scheduled_at && !t) return null;
+    const base = feed.scheduled_at ? new Date(feed.scheduled_at) : new Date(`${feed.post_date}T${t}:00-03:00`);
+    return new Date(base.getTime() + (s.story_offset || 0) * 60000);
+  }
+  const hm = (d) => { const [h, m] = d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit", timeZone: "America/Sao_Paulo" }).split(":"); return `${Number(h)}h${m === "00" ? "" : m}`; };
+  const dayLong = (d) => d.toLocaleDateString("pt-BR", { day: "numeric", month: "long", timeZone: "America/Sao_Paulo" });
+  const STICKERS = {
+    enquete: { label: "Enquete", hint: "Pergunta e opções da enquete" },
+    link: { label: "Link", hint: "Para onde o link leva. Vazio = post do feed" },
+    pergunta: { label: "Caixa de perguntas", hint: "Pergunta que aparece na caixa" },
+    outra: { label: "Outra", hint: "Descreva a figurinha" },
+  };
+
+  // Com Stories no card, vale a peça menos adiantada
   function postSummary(data, post) {
+    const feed = ownSummary(data, post);
+    const st = post.story && stageState(data, post.story, "arte").status;
+    if (!st || st === "aguardando") return feed;
+    return ["pendente", "contestado", "reprovado"].find((k) => feed === k || st === k) || feed;
+  }
+  function ownSummary(data, post) {
     // status geral do card = etapa mais avançada que já existe
     const order = ["arte", "copy", "pauta"];
     for (const s of order) {
@@ -70,7 +107,7 @@ window.G = (() => {
   function historyList(data, decisions, label) {
     if (!decisions.length) return null;
     return el("details", {},
-      el("summary", {}, `Histórico${label ? ` da ${label}` : ""} (${decisions.length})`),
+      el("summary", {}, `Histórico${label ? ` d${label === "Stories" ? "o" : "a"} ${label}` : ""} (${decisions.length})`),
       el("ul", { class: "history" }, decisions.slice().reverse().map((d) =>
         el("li", { class: d.status },
           el("span", { class: "whoname" }, actorName(data, d.actor)), " — ", STATUS_LABEL[d.status] || d.status,
@@ -229,6 +266,23 @@ window.G = (() => {
     return { col: "espera" };
   }
 
+  // Estado do card inteiro: feed e Stories juntos, vale a peça menos adiantada.
+  // Pauta e copy continuam sendo do feed; o Stories entra na conta a partir da arte.
+  const storyState = (d, s) => {
+    const st = kanbanState(d, { ...s, kind: "oportunidade" });
+    // Sem nada ainda: falta a arte (texto das telas é opcional)
+    return ["copy", "espera"].includes(st.col) || (st.col === "producao" && st.stage === "copy") ? { col: s.assignee ? "producao" : "fazer", stage: "arte" } : st;
+  };
+  const ORDER = ["ajuste", "fazer", "producao", "revisao", "cliente", "aprovado", "agendado"];
+  function cardState(d, p) {
+    const feed = kanbanState(d, p);
+    if (!p.story || ["espera", "copy", "fazer"].includes(feed.col)) return feed;
+    const st = isOut(p.story) ? { col: "agendado" } : storyState(d, p.story);
+    // O card do feed já em andamento não volta para "A fazer" por causa do Stories
+    const s = st.col === "fazer" ? { ...st, col: "producao" } : st;
+    return ORDER.indexOf(s.col) < ORDER.indexOf(feed.col) ? { ...s, piece: "stories" } : feed;
+  }
+
   const coverPending = (v) => !!v && !v.sent && (v.cover_options || []).length > 1 && !v.cover_choice;
 
   // O post está completo para ir ao cliente? Arte sempre; texto e legenda também, menos no Stories.
@@ -251,7 +305,6 @@ window.G = (() => {
     // Por parte: copy e arte podem ir ao cliente separadas
     const part = (stage, v, missing) => ({ ok: !missing.length && !!v && !(v.sent === false && v.review_note) && (v?.number || 0) > sentMax(stage), falta: missing, ajuste: !!(v && !v.sent && v.review_note), novo: (v?.number || 0) > sentMax(stage) });
     const copyFalta = falta.filter((f) => f !== "arte" && f !== escolha);
-    if (p.format === "stories" && (!copy || !(copy.copy_text || "").trim())) copyFalta.push("texto da arte");
     const parts = { copy: part("copy", copy, copyFalta), arte: part("arte", arte, falta.filter((f) => f === "arte" || f === escolha)) };
     return { ok: !falta.length && !ajuste && novo, falta, ajuste, novo, parts };
   }
@@ -366,9 +419,9 @@ window.G = (() => {
   }
 
   // Botão de admin para marcar/desmarcar "publicado" à mão. A regra fica no banco (set_published_manual).
-  function publishToggle(sb, post, onDone) {
+  function publishToggle(sb, post, onDone, labels = ["Marcar como publicado", "Desmarcar publicado"]) {
     const on = post.publish_status === "publicado";
-    const b = el("button", { class: `btn ${on ? "ghost" : "pub"}`, type: "button" }, on ? "Desmarcar publicado" : "Marcar como publicado");
+    const b = el("button", { class: `btn ${on ? "ghost" : "pub"}`, type: "button" }, labels[on ? 1 : 0]);
     b.addEventListener("click", async () => {
       if (on && !(await ask({ title: "Desmarcar publicado?", text: "O post volta para o status anterior no calendário.", okLabel: "Desmarcar" }))) return;
       b.disabled = true;
@@ -424,6 +477,11 @@ window.G = (() => {
 
   // Status do post no calendário (cliente e admin): publicado > agendado > resumo das aprovações
   function calStatus(data, p) {
+    // Feed na agenda, mas o Stories do card ainda depende de resposta
+    if (p.story && !isLocked(p.story)) {
+      const s = stageState(data, p.story, "arte").status;
+      if (["pendente", "contestado", "reprovado"].includes(s)) return s;
+    }
     if (p.publish_status === "publicado") return "publicado";
     if (p.scheduled) return "agendado";
     try { return postSummary(data, p); } catch { return "pendente"; }
@@ -493,5 +551,5 @@ window.G = (() => {
     box.querySelector(".lb-close").focus();
   }
 
-  return { lightbox, scrollTo, calStatus, calLegend, refsView, isHttp, refHost, statusSelect, publishToggle, leave, trapFocus, toast, ask, skeleton, reduceMotion, readiness, coverPending, radarImpacto, radarScope, radarStatus, groupByPeriod, groupedList, KANBAN_SUB, kanbanState, radarTiming, radarEmpty, icon, navLink, STAGES, FORMATS, STATUS_LABEL, el, latestVersion, stageState, pauteLocked, postSummary, fmtDate, MONTHS, DOW, when, actorName, historyList, logoMark };
+  return { nest, formatLabel, isOut, isLocked, storyTime, hm, dayLong, STICKERS, storyState, cardState, lightbox, scrollTo, calStatus, calLegend, refsView, isHttp, refHost, statusSelect, publishToggle, leave, trapFocus, toast, ask, skeleton, reduceMotion, readiness, coverPending, radarImpacto, radarScope, radarStatus, groupByPeriod, groupedList, KANBAN_SUB, kanbanState, radarTiming, radarEmpty, icon, navLink, STAGES, FORMATS, STATUS_LABEL, el, latestVersion, stageState, pauteLocked, postSummary, fmtDate, MONTHS, DOW, when, actorName, historyList, logoMark };
 })();
