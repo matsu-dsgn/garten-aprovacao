@@ -8,11 +8,16 @@
   const params = new URLSearchParams(location.search);
   const slug = params.get("m");
   const token = new URLSearchParams(location.hash.slice(1)).get("k");
-  if (slug && token) document.getElementById("top-actions").prepend(
+  // Link de um post (?p=id): a página mostra só ele. Se o post não existir mais, cai no mês inteiro.
+  const target = /^[0-9a-f-]{36}$/.test(params.get("p") || "") ? params.get("p") : null;
+  let solo = null;
+  const showNav = () => document.getElementById("top-actions").prepend(
     el("nav", { class: "topnav" },
-      G.navLink(location.pathname.split("/").pop() + location.search + location.hash, "Pauta do mês", "pauta", true),
+      G.navLink(monthHref(), "Pauta do mês", "pauta", true),
       G.navLink(`radar-cliente.html?m=${encodeURIComponent(slug)}#k=${encodeURIComponent(token)}`, "Radar", "radar", false),
       G.navLink(`relatorio-cliente.html?m=${encodeURIComponent(slug)}#k=${encodeURIComponent(token)}`, "Relatório", "publicacoes", false)));
+  const monthHref = () => `index.html?m=${encodeURIComponent(slug)}#k=${encodeURIComponent(token)}`;
+  if (slug && token && !target) showNav();
   const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
   // Sessão de admin no mesmo navegador (Rapha logado no painel): libera controles só dele.
   // O cliente nunca carrega o Supabase; a permissão real é checada no banco.
@@ -426,10 +431,11 @@
     // Regra: aprovado, agendado ou publicado começa fechado; o resto (sua vez, ajuste, discussão, em produção) aberto
     const summ = G.postSummary(data, post);
     const cs = G.calStatus(data, post);
-    const open = post.id in openCards ? openCards[post.id] : !["aprovado", "agendado", "publicado"].includes(cs);
-    const toggle = el("button", { class: "card-toggle", type: "button", "aria-expanded": String(open), "aria-controls": `post-${post.id}`,
+    const open = solo ? true : post.id in openCards ? openCards[post.id] : !["aprovado", "agendado", "publicado"].includes(cs);
+    const pill = el("span", { class: `pill ${cs}` }, cs === "agendado" ? "Agendado" : cs === "publicado" ? "Publicado" : LABEL[summ] || summ);
+    const toggle = solo ? pill : el("button", { class: "card-toggle", type: "button", "aria-expanded": String(open), "aria-controls": `post-${post.id}`,
       onclick: () => toggleCard(post.id, !open) },
-      el("span", { class: `pill ${cs}` }, cs === "agendado" ? "Agendado" : cs === "publicado" ? "Publicado" : LABEL[summ] || summ),
+      pill,
       el("span", { class: "card-toggle-txt" }, open ? "Recolher" : "Ver post"), el("i", { "aria-hidden": "true" }, "⌄"));
     return el("article", { class: `card reveal${opp ? " is-opp" : ""}${open ? "" : " is-closed"}`, id: `post-${post.id}`, "data-status": G.postSummary(data, post), "data-opp": opp ? "1" : null },
       el("div", { class: "date-col" }, el("b", {}, d.getDate()), el("span", {}, `${G.DOW[d.getDay()]} · ${G.MONTHS[d.getMonth()]}`)),
@@ -531,6 +537,15 @@
     document.getElementById("todo")?.replaceWith(todo());
   }
 
+  // Link de um post: só o card, no topo, sem hero, calendário nem barra do mês
+  function renderSolo() {
+    app.replaceChildren(el("section", { class: "wrap solo" },
+      el("h1", { class: "sr-only" }, `Aprovação de post · ${data.month.title}`),
+      el("div", { class: "cards" }, card(solo)),
+      el("a", { class: "solo-month", href: monthHref() }, "Ver o mês inteiro")));
+    observe();
+  }
+
   function render() {
     app.replaceChildren(
       hero(),
@@ -555,11 +570,11 @@
     }
     try {
       data = await api("GET");
-      document.title = `Garten — ${data.month.title}`;
-      render();
+      solo = data.posts.find((p) => p.id === target) || null;
+      document.title = `Garten — ${solo ? solo.title : data.month.title}`;
+      if (solo) renderSolo();
+      else { if (target) showNav(); render(); }
       detectAdmin().catch(() => {});
-      const target = params.get("p");
-      if (target && /^[0-9a-f-]{36}$/.test(target)) setTimeout(() => goTo(target), 350);
     } catch (e) { gate("Não foi possível abrir", e.message); }
   }
   init();

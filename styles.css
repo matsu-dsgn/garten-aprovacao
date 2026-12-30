@@ -1302,3 +1302,11 @@ html.lenis, html.lenis body { height: auto; }
 .lenis.lenis-smooth { scroll-behavior: auto !important; }
 .lenis.lenis-smooth [data-lenis-prevent] { overscroll-behavior: contain; }
 .lenis.lenis-stopped { overflow: clip; }
+
+/* ---------- Link de um post: a página mostra só ele ---------- */
+.solo { padding-top: 32px; padding-bottom: 64px; }
+.solo .cards { margin: 0 0 24px; }
+.solo .card-title > .pill { flex: none; }
+.solo-month { display: inline-flex; align-items: center; min-height: 44px; color: var(--ink-soft); font-size: 14px; text-underline-offset: 3px; }
+.solo-month:hover { color: var(--ink); }
+@media (max-width: 720px) { .solo { padding-top: 20px; } }
