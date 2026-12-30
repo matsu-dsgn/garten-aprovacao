@@ -51,7 +51,7 @@
       posts: posts || [], all, sent: all.filter((x) => x.sent), drafts: all.filter((x) => !x.sent),
       decisions: dec.data || [], comments: com.data || [], team: team.data || [], editorias: eds.data || [],
     };
-    d.urls = await GWork.signed(sb, all.flatMap((x) => x.asset_paths || []));
+    d.urls = await GWork.signed(sb, all.flatMap(GWork.pathsOf));
   }
 
   // ---------- Board ----------
@@ -329,14 +329,14 @@
       copy: "Escrever texto da arte e legenda",
       fazer: "Produzir a arte",
       producao: "Subir a arte quando terminar",
-      revisao: me.role === "admin" ? "Revisar e enviar ao cliente" : "Aguardando aprovação do Rapha",
+      revisao: me.role === "admin" ? (G.coverPending(curArte) ? `Escolher a ${p.format === "carrossel" ? "capa" : "arte"} e enviar ao cliente` : "Revisar e enviar ao cliente") : "Aguardando aprovação do Rapha",
       cliente: "Aguardando Wilker ou Letícia",
       ajuste: `Ajustar ${st.stage === "copy" ? "texto/legenda" : "a arte"} conforme o pedido${st.internal ? " do Rapha" : ""}`,
       aprovado: me.role === "admin" ? "Agendar a publicação" : "Aprovado · aguardando agendamento",
       agendado: GWork.schedLabel(p),
     };
     const dateTxt = G.fmtDate(p.post_date).toLocaleDateString("pt-BR", { weekday: "long", day: "numeric", month: "long" });
-    const nSlides = curArte?.asset_paths?.length || 0;
+    const nSlides = curArte ? (curArte.asset_paths || []).length + (G.coverPending(curArte) ? 1 : 0) : 0;
     const fact = (k, v) => v ? el("div", { class: "kd-fact" }, el("dt", {}, k), el("dd", {}, v)) : null;
     const head = el("header", { class: "kd-head" },
       el("div", { class: "kd-top" },
@@ -418,7 +418,7 @@
     const right = el("div", { class: "kd-col" },
       el("section", { class: "kd-block" },
         el("div", { class: "kd-bh" }, el("span", { class: "eyebrow" }, "Arte"), curArte ? tagEl(curArte, "arte") : null),
-        curArte ? (curArte.is_options ? optionsGrid(curArte.asset_paths || []) : carousel(curArte.asset_paths || [], notes)) : el("p", { class: "msg" }, "Nenhuma arte enviada ainda."),
+        curArte ? [coverRow(curArte, p), G.coverPending(curArte) ? null : carousel(curArte.asset_paths || [], notes)] : el("p", { class: "msg" }, "Nenhuma arte enviada ainda."),
         curArte ? sendBtnFor(curArte) : null,
         mayArte ? el("div", { class: "kd-upload" }, el("span", { class: "eyebrow" }, curArte ? "Nova versão da arte" : "Subir arte"), cmp.arteEl) : null),
       arteVersions.length > 1 ? el("details", { class: "kd-hist" },
@@ -476,17 +476,22 @@
     return el("div", { class: "kc" }, el("div", { class: "kc-stage" }, track, prev, next), el("div", { class: "kc-bar" }, dots, count));
   }
 
-  // Opções de arte: diferente do carrossel, não é sequência de lâminas — são variações da mesma arte.
-  // Mostradas lado a lado, sem navegação de "próxima lâmina". A escolha de qual vai ao cliente é no painel de revisão.
-  function optionsGrid(paths) {
-    if (!paths.length) return null;
-    return el("div", { class: "kc-options" }, paths.map((path, i) =>
-      el("figure", { class: "kc-option" },
-        /\.mp4$/i.test(path)
-          ? el("video", { src: d.urls[path], controls: true, preload: "metadata" })
-          : el("button", { type: "button", class: "thumb-zoom", "aria-label": `Ampliar opção ${i + 1}`, onclick: () => G.lightbox(paths, i, d.urls) },
-              el("img", { src: d.urls[path], alt: `Opção ${i + 1}`, loading: "lazy" })),
-        el("figcaption", {}, `Opção ${i + 1}`))));
+  // Opções de capa/arte no bloco da arte. A escolha é feita na revisão interna; aqui o time vê o que subiu e o que ficou.
+  function coverRow(v, p) {
+    const O = v.cover_options || [];
+    if (!O.length) return null;
+    const pending = G.coverPending(v);
+    if (me.role === "admin") return pending ? el("p", { class: "msg" }, "Escolha a versão na revisão interna, acima.") : null;
+    const w = p.format === "carrossel" ? "capa" : "arte";
+    const rest = pending ? (v.asset_paths || []) : [];
+    const thumb = (list, path, label) => GWork.isVideo(path) ? el("video", { src: d.urls[path], controls: true, preload: "metadata" })
+      : el("button", { type: "button", class: "thumb-zoom", "aria-label": `Ampliar ${label}`, onclick: () => G.lightbox(list, list.indexOf(path), d.urls) }, el("img", { src: d.urls[path], alt: "" }));
+    return el("div", { class: "cover-row" },
+      el("p", { class: "msg" }, pending ? `${O.length} opções de ${w} com o Rapha para escolher.` : `O Rapha escolheu a ${w} ${GWork.optLetter(O.indexOf(v.cover_choice))}.`),
+      el("ol", { "aria-label": `Opções de ${w}` }, O.map((path, i) => el("li", { class: pending ? "" : v.cover_choice === path ? "on" : "off" },
+        thumb(O, path, `opção ${GWork.optLetter(i)}`), el("span", { class: "tag-out" }, GWork.optLetter(i))))),
+      rest.length ? [el("p", { class: "msg" }, "Demais lâminas"), el("ol", { "aria-label": "Demais lâminas" }, rest.map((path, i) => el("li", {},
+        thumb(rest, path, `lâmina ${i + 2}`), el("span", { class: "tag-out" }, String(i + 2)))))] : null);
   }
 
   function render() {
@@ -531,7 +536,8 @@
   }
 
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && openPost) closeDetail();
+    // Com a arte ampliada, Esc fecha só ela
+    if (e.key === "Escape" && openPost && !document.querySelector(".lightbox")) closeDetail();
   });
 
   async function boot() {

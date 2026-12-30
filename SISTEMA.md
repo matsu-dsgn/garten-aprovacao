@@ -113,6 +113,7 @@ Admin ──► Edge Function "relatorio" ──► congela números do mês
 - Tudo que a equipe sobe nasce **rascunho**; o cliente só vê depois que o admin clica **"Enviar ao cliente"** (`send_post`).
 - Admin pode **pedir ajuste interno** em uma versão (`request_internal_adjust`).
 - **Comentários internos** por post (o cliente nunca vê).
+- **Opções de capa:** no carrossel o upload tem dois campos, *Capa* (até 5 versões, A a E) e *Demais lâminas* (em sequência, ordem por arrastar). No post de feed há um campo só, que aceita várias versões. O admin marca na revisão interna qual vai ao cliente (`choose_cover`) e pode trocar até enviar. As não escolhidas ficam em `versions.cover_options`, só para a equipe; o banco recusa enviar sem escolha (`guard_cover`).
 - Upload: PNG, JPG e MP4. Tipo checado pelos **bytes do arquivo** (não só pela extensão); WEBP é recusado porque o Instagram não publica.
 
 ### 4.5 Posts de oportunidade
@@ -174,7 +175,7 @@ Admin ──► Edge Function "relatorio" ──► congela números do mês
 | `radar_runs`, `radar_alerts` | Radar legislativo |
 | `push_subscriptions` | Inscrições de Web Push |
 
-Funções RPC principais: `my_role`, `auth_email`, `my_funcao`, `is_admin`, `is_team`, `rotate_month_token`, `revoke_month_token`, `claim_post`, `send_post`, `request_internal_adjust`, `schedule_post`, `mark_notifications_read`, `set_media_editoria`, `save_push_subscription`, `delete_push_subscription`.
+Funções RPC principais: `my_role`, `auth_email`, `my_funcao`, `is_admin`, `is_team`, `rotate_month_token`, `revoke_month_token`, `claim_post`, `send_post`, `request_internal_adjust`, `choose_cover`, `schedule_post`, `mark_notifications_read`, `set_media_editoria`, `save_push_subscription`, `delete_push_subscription`.
 
 ---
 

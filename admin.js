@@ -433,7 +433,7 @@
     // Miniaturas: rascunhos + arte atual de cada post (o que está com o cliente)
     const sentAll = all.filter((x) => x.sent);
     const curArtes = posts.map((p) => G.latestVersion(sentAll, p.id, "arte")).filter(Boolean);
-    const draftUrls = await GWork.signed(sb, [...drafts, ...curArtes].flatMap((x) => x.asset_paths || []));
+    const draftUrls = await GWork.signed(sb, [...drafts, ...curArtes].flatMap(GWork.pathsOf));
     return { posts, allVersions: all, versions: sentAll, drafts, draftUrls, decisions: d.data || [], approvers: a.data || [], comments: c.data || [], team: t.data || [] };
   }
 
